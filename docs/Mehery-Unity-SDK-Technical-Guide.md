@@ -40,13 +40,13 @@ You also need a test phone. Android 13 and newer will show the notification perm
 
 ### 1.2 Add the package
 
-After the GitHub repository exists, this is the customer install. Unity 2021.3 or newer.
+This is the customer install. Unity 2021.3 or newer.
 
 1. In Unity, open **Window → Package Manager**.
 2. Click **+ → Add package from git URL…**
 3. Paste `https://github.com/mehery-soccom/PushApp-Unity.git#v0.1.0`
 
-That URL is the publish link. `v0.1.0` is the version tag. The repository is not created yet. Until it exists, use **+ → Add package from disk…** and select this folder’s `package.json`.
+That URL is the publish link. `v0.1.0` is the version tag. For a local copy, use **+ → Add package from disk…** and select this folder’s `package.json`.
 
 Unity imports:
 
