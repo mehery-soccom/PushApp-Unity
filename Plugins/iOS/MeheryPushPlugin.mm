@@ -1,0 +1,1241 @@
+#import <UIKit/UIKit.h>
+#import <WebKit/WebKit.h>
+#import <UserNotifications/UserNotifications.h>
+#import <FirebaseCore/FirebaseCore.h>
+#import <FirebaseMessaging/FirebaseMessaging.h>
+#import <objc/runtime.h>
+#import <string.h>
+
+extern "C" void UnitySendMessage(const char* objectName, const char* methodName, const char* message);
+
+static void MeheryInstallDelegate(void);
+
+static char s_token[512];
+static void (*s_originalDidRegister)(id, SEL, UIApplication*, NSData*);
+static void (*s_originalDidReceive)(id, SEL, UIApplication*, NSDictionary*, void (^)(UIBackgroundFetchResult));
+static NSString* s_lastPushKey = nil;
+static NSTimeInterval s_lastPushAt = 0;
+
+static NSString* MeheryHexToken(NSData* deviceToken) {
+    const unsigned char* bytes = (const unsigned char*)deviceToken.bytes;
+    NSMutableString* hex = [NSMutableString stringWithCapacity:deviceToken.length * 2];
+    for (NSUInteger i = 0; i < deviceToken.length; i++) {
+        [hex appendFormat:@"%02x", bytes[i]];
+    }
+    return hex;
+}
+
+static void MeheryDeliverToken(NSString* hex) {
+    if (hex.length == 0) {
+        return;
+    }
+    strncpy(s_token, hex.UTF8String, sizeof(s_token) - 1);
+    s_token[sizeof(s_token) - 1] = '\0';
+    UnitySendMessage("MeheryPush", "OnNativeToken", s_token);
+}
+
+static NSString* MeheryPref(NSString* key) {
+    id value = [[NSUserDefaults standardUserDefaults] stringForKey:key];
+    return [value isKindOfClass:[NSString class]] ? (NSString*)value : @"";
+}
+
+static NSString* MeheryFirst(NSDictionary* data, NSArray<NSString*>* keys);
+
+static void MeheryApplyDeviceHeaders(NSMutableURLRequest* request, NSString* deviceId) {
+    NSString* bundleId = [NSBundle mainBundle].bundleIdentifier ?: @"";
+    CGSize size = [UIScreen mainScreen].bounds.size;
+    [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    [request setValue:@"0.1.21" forHTTPHeaderField:@"X-App-Version"];
+    [request setValue:bundleId forHTTPHeaderField:@"X-Bundle-ID"];
+    [request setValue:deviceId forHTTPHeaderField:@"X-Device-ID"];
+    [request setValue:@"iOS" forHTTPHeaderField:@"X-OS-Name"];
+    [request setValue:@"iOS" forHTTPHeaderField:@"X-System-Name"];
+    [request setValue:[UIDevice currentDevice].systemVersion forHTTPHeaderField:@"X-OS-Version"];
+    [request setValue:[UIDevice currentDevice].model forHTTPHeaderField:@"X-Device-Model"];
+    [request setValue:[NSString stringWithFormat:@"%dx%d", (int)size.width, (int)size.height] forHTTPHeaderField:@"X-Screen-Resolution"];
+    [request setValue:(size.width > size.height ? @"Landscape" : @"Portrait") forHTTPHeaderField:@"X-Device-Orientation"];
+}
+
+static NSString* MeheryJsonEscape(NSString* value) {
+    NSString* text = value ?: @"";
+    text = [text stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"];
+    return [text stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
+}
+
+static void MeheryAppendJson(NSMutableString* json, NSString* key, NSString* value) {
+    if (value.length == 0) {
+        return;
+    }
+    [json appendFormat:@",\"%@\":\"%@\"", key, MeheryJsonEscape(value)];
+}
+
+static void MeheryTrackPush(NSDictionary* info, NSString* event, NSString* ctaLabel, NSString* buttonId) {
+    if (![info isKindOfClass:[NSDictionary class]] || event.length == 0) {
+        return;
+    }
+    NSString* token = MeheryFirst(info, @[@"t", @"click_token", @"clickToken", @"track_token", @"trackToken"]);
+    if (token.length == 0) {
+        NSLog(@"[MeheryPush] push track skipped, click token missing");
+        return;
+    }
+    NSString* server = MeheryPref(@"mehery_server_url");
+    if (server.length == 0) {
+        NSLog(@"[MeheryPush] push track skipped, server url is empty");
+        return;
+    }
+    NSString* userId = MeheryPref(@"mehery_user_id");
+    if (userId.length == 0) {
+        userId = MeheryPref(@"mehery_guest_id");
+    }
+    NSString* deviceId = MeheryPref(@"mehery_device_id");
+    NSMutableString* json = [NSMutableString stringWithFormat:@"{\"t\":\"%@\",\"event\":\"%@\"", MeheryJsonEscape(token), MeheryJsonEscape(event)];
+    MeheryAppendJson(json, @"messageId", MeheryFirst(info, @[@"messageId", @"message_id"]));
+    MeheryAppendJson(json, @"filterId", MeheryFirst(info, @[@"filterId", @"filter_id"]));
+    MeheryAppendJson(json, @"notificationId", MeheryFirst(info, @[@"notification_id", @"notificationId"]));
+    MeheryAppendJson(json, @"user_id", userId);
+    MeheryAppendJson(json, @"device_id", deviceId);
+    if (userId.length > 0 && deviceId.length > 0) {
+        MeheryAppendJson(json, @"contact_id", [NSString stringWithFormat:@"%@_%@", userId, deviceId]);
+    }
+    MeheryAppendJson(json, @"p_id", MeheryPref(@"mehery_p_id"));
+    MeheryAppendJson(json, @"session_id", MeheryPref(@"mehery_session_id"));
+    if ([event isEqualToString:@"dismissed"]) {
+        [json appendString:@",\"data\":{}"];
+    } else if ([event isEqualToString:@"opened"]) {
+        if (ctaLabel.length > 0) {
+            [json appendFormat:@",\"data\":{\"ctaId\":\"%@\"}", MeheryJsonEscape(ctaLabel)];
+        }
+    } else if ([event isEqualToString:@"cta"]) {
+        [json appendFormat:@",\"data\":{\"ctaId\":\"%@\",\"button_id\":\"%@\"}", MeheryJsonEscape(ctaLabel), MeheryJsonEscape(buttonId)];
+    }
+    [json appendString:@"}"];
+    NSData* body = [json dataUsingEncoding:NSUTF8StringEncoding];
+    NSString* url = [server stringByAppendingString:@"/pushapp/api/v1/notification/push/track"];
+    NSMutableURLRequest* request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
+    request.HTTPMethod = @"POST";
+    [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    [request setValue:@"iOS" forHTTPHeaderField:@"X-OS-Name"];
+    request.HTTPBody = body;
+    [[[NSURLSession sharedSession] dataTaskWithRequest:request completionHandler:^(NSData* data, NSURLResponse* response, NSError* error) {
+        NSInteger code = [response isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse*)response).statusCode : 0;
+        NSLog(@"[MeheryPush] push track %@ %ld %@", event, (long)code, error.localizedDescription ?: @"");
+    }] resume];
+}
+
+static void MeheryPostJson(NSString* path, NSDictionary* body, NSString* deviceId, NSString* label) {
+    NSString* server = MeheryPref(@"mehery_server_url");
+    if (server.length == 0) {
+        NSLog(@"[MeheryPush] %@ skipped, server missing", label);
+        return;
+    }
+    NSData* json = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+    NSString* url = [server stringByAppendingString:path];
+    NSMutableURLRequest* request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
+    request.HTTPMethod = @"POST";
+    request.HTTPBody = json;
+    MeheryApplyDeviceHeaders(request, deviceId);
+    [[[NSURLSession sharedSession] dataTaskWithRequest:request completionHandler:^(NSData* data, NSURLResponse* response, NSError* error) {
+        NSInteger code = [response isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse*)response).statusCode : 0;
+        NSLog(@"[MeheryPush] %@ %ld %@", label, (long)code, error.localizedDescription ?: @"");
+    }] resume];
+}
+
+static void MeheryUploadFcmToken(NSString* fcmToken, NSString* apnsToken, int attempt) {
+    NSString* deviceId = MeheryPref(@"mehery_device_id");
+    NSString* userId = MeheryPref(@"mehery_user_id");
+    NSString* guestId = MeheryPref(@"mehery_guest_id");
+    NSString* identity = userId.length > 0 ? userId : guestId;
+    NSString* token = apnsToken.length > 0 ? apnsToken : MeheryPref(@"mehery_device_token");
+    NSString* channel = MeheryPref(@"mehery_channel_id");
+    if (fcmToken.length == 0 || deviceId.length == 0 || token.length == 0 || channel.length == 0) {
+        if (attempt < 8) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                MeheryUploadFcmToken(fcmToken, apnsToken, attempt + 1);
+            });
+        } else {
+            NSLog(@"[MeheryPush] fcm token not sent, registration prefs missing");
+        }
+        return;
+    }
+    NSDictionary* registerBody = @{
+        @"platform": @"ios",
+        @"token": token,
+        @"device_id": deviceId,
+        @"channel_id": channel,
+        @"fcm_token": fcmToken,
+    };
+    MeheryPostJson(@"/pushapp/api/device/register", registerBody, deviceId, @"device register");
+    if (identity.length == 0) {
+        if (attempt < 8) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                MeheryUploadFcmToken(fcmToken, apnsToken, attempt + 1);
+            });
+        }
+        return;
+    }
+    NSDictionary* updateBody = @{
+        @"contact_id": [NSString stringWithFormat:@"%@_%@", identity, deviceId],
+        @"token": token,
+        @"channel_id": channel,
+        @"fcm_token": fcmToken,
+    };
+    MeheryPostJson(@"/pushapp/api/update/token", updateBody, deviceId, @"fcm token update");
+}
+
+static BOOL MeheryIsSandboxPush(void) {
+    NSString* path = [[NSBundle mainBundle] pathForResource:@"embedded" ofType:@"mobileprovision"];
+    NSString* text = path == nil ? nil : [NSString stringWithContentsOfFile:path encoding:NSISOLatin1StringEncoding error:nil];
+    if (text.length == 0) {
+        return NO;
+    }
+    NSRange marker = [text rangeOfString:@"<key>aps-environment</key>"];
+    if (marker.location == NSNotFound) {
+        return NO;
+    }
+    NSString* tail = [text substringFromIndex:marker.location];
+    NSRange end = [tail rangeOfString:@"</string>"];
+    NSString* slice = end.location == NSNotFound ? tail : [tail substringToIndex:end.location];
+    return [slice containsString:@"development"];
+}
+
+static void MeheryFetchFcmToken(NSData* deviceToken, NSString* apns, int attempt) {
+    FIRMessaging* messaging = [FIRMessaging messaging];
+    [messaging tokenWithCompletion:^(NSString* fcmToken, NSError* error) {
+        if (fcmToken.length == 0) {
+            NSLog(@"[MeheryPush] fcm token failed %@", error.localizedDescription ?: @"");
+            if (attempt < 8) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    MeheryFetchFcmToken(deviceToken, apns, attempt + 1);
+                });
+            }
+            return;
+        }
+        NSLog(@"[MeheryPush] fcm token ready");
+        MeheryInstallDelegate();
+        [messaging subscribeToTopic:@"topic_pushapp_all_flutter" completion:^(NSError* topicError) {
+            NSLog(@"[MeheryPush] topic %@", topicError == nil ? @"subscribed" : topicError.localizedDescription);
+        }];
+        MeheryUploadFcmToken(fcmToken, apns, 0);
+    }];
+}
+
+static void MeheryConnectFirebase(NSData* deviceToken) {
+    if (deviceToken.length == 0) {
+        return;
+    }
+    if ([FIRApp defaultApp] == nil) {
+        [FIRApp configure];
+    }
+    BOOL sandbox = MeheryIsSandboxPush();
+    NSLog(@"[MeheryPush] apns environment %@", sandbox ? @"sandbox" : @"production");
+    NSData* token = [deviceToken copy];
+    NSString* apns = MeheryHexToken(token);
+    FIRMessaging* messaging = [FIRMessaging messaging];
+    messaging.autoInitEnabled = YES;
+    [messaging setAPNSToken:token type:sandbox ? FIRMessagingAPNSTokenTypeSandbox : FIRMessagingAPNSTokenTypeProd];
+    MeheryFetchFcmToken(token, apns, 0);
+}
+
+static void MeheryDidRegister(id self, SEL cmd, UIApplication* application, NSData* deviceToken) {
+    if (s_originalDidRegister != NULL) {
+        s_originalDidRegister(self, cmd, application, deviceToken);
+    }
+    MeheryInstallDelegate();
+    MeheryDeliverToken(MeheryHexToken(deviceToken));
+    MeheryConnectFirebase(deviceToken);
+}
+
+static NSString* MeheryText(id value) {
+    if (![value isKindOfClass:[NSString class]]) {
+        return nil;
+    }
+    NSString* text = [(NSString*)value stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return text.length == 0 ? nil : text;
+}
+
+static NSString* MeheryFirst(NSDictionary* data, NSArray<NSString*>* keys) {
+    for (NSString* key in keys) {
+        NSString* text = MeheryText(data[key]);
+        if (text != nil) {
+            return text;
+        }
+    }
+    return nil;
+}
+
+static BOOL MeheryHasAlert(NSDictionary* userInfo) {
+    NSDictionary* aps = userInfo[@"aps"];
+    if (![aps isKindOfClass:[NSDictionary class]]) {
+        return NO;
+    }
+    id alert = aps[@"alert"];
+    if (MeheryText(alert) != nil) {
+        return YES;
+    }
+    if ([alert isKindOfClass:[NSDictionary class]]) {
+        return MeheryFirst(alert, @[@"title", @"body", @"subtitle"]) != nil;
+    }
+    return NO;
+}
+
+static BOOL MeheryDuplicate(NSString* title, NSString* body) {
+    NSString* key = [NSString stringWithFormat:@"%@\n%@", title ?: @"", body ?: @""];
+    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+    if ([key isEqualToString:s_lastPushKey] && now - s_lastPushAt < 3.0) {
+        return YES;
+    }
+    s_lastPushKey = key;
+    s_lastPushAt = now;
+    return NO;
+}
+
+static NSString* MeheryOpenDestination(NSDictionary* data) {
+    NSString* value = MeheryFirst(data, @[
+        @"notification_url", @"notificationUrl", @"deeplink", @"deep_link", @"deepLink",
+        @"click_url", @"clickUrl", @"landing_url", @"landingUrl", @"link", @"url"
+    ]);
+    if (value.length == 0) {
+        return nil;
+    }
+    if ([value containsString:@"://"] || [value hasPrefix:@"/"] || [value rangeOfString:@"^[A-Za-z0-9_-]+$" options:NSRegularExpressionSearch].location != NSNotFound) {
+        return value;
+    }
+    return nil;
+}
+
+static void MeheryOpenDestinationNow(NSString* destination) {
+    if (destination.length == 0) {
+        return;
+    }
+    if ([destination containsString:@"://"]) {
+        NSURL* link = [NSURL URLWithString:destination];
+        if (link != nil) {
+            [[UIApplication sharedApplication] openURL:link options:@{} completionHandler:nil];
+        }
+        return;
+    }
+    [[NSUserDefaults standardUserDefaults] setObject:destination forKey:@"mehery_pending_open"];
+    UnitySendMessage("MeheryPush", "OnNotificationOpen", destination.UTF8String);
+}
+
+static NSString* MeheryImageUrl(id value) {
+    NSString* text = MeheryText(value);
+    if (text.length == 0 && [value isKindOfClass:[NSDictionary class]]) {
+        text = MeheryFirst((NSDictionary*)value, @[@"image", @"imageUrl", @"image_url", @"url", @"src"]);
+    }
+    if (text.length == 0) {
+        return nil;
+    }
+    text = [text stringByReplacingOccurrencesOfString:@"\\/" withString:@"/"];
+    if (text.length >= 2 && [text hasPrefix:@"\""] && [text hasSuffix:@"\""]) {
+        text = [text substringWithRange:NSMakeRange(1, text.length - 2)];
+    }
+    NSString* decoded = [text stringByRemovingPercentEncoding];
+    if (decoded.length > 0) {
+        text = decoded;
+    }
+    NSRange https = [text rangeOfString:@"https://" options:NSCaseInsensitiveSearch];
+    NSRange http = [text rangeOfString:@"http://" options:NSCaseInsensitiveSearch];
+    NSRange range = https.location == NSNotFound ? http : (http.location == NSNotFound || https.location < http.location ? https : http);
+    if (range.location == NSNotFound) {
+        return nil;
+    }
+    text = [[text substringFromIndex:range.location] stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"\"'<>] "]];
+    return text.length == 0 ? nil : text;
+}
+
+static void MeheryCollectImages(NSMutableOrderedSet* urls, id value) {
+    if ([value isKindOfClass:[NSArray class]]) {
+        for (id item in (NSArray*)value) {
+            MeheryCollectImages(urls, item);
+        }
+        return;
+    }
+    if ([value isKindOfClass:[NSDictionary class]]) {
+        NSString* nested = MeheryImageUrl(value);
+        if (nested != nil) {
+            [urls addObject:nested];
+        }
+        return;
+    }
+    NSString* text = MeheryText(value);
+    if (text.length == 0) {
+        return;
+    }
+    text = [text stringByReplacingOccurrencesOfString:@"\\/" withString:@"/"];
+    if ([text hasPrefix:@"["]) {
+        NSData* raw = [text dataUsingEncoding:NSUTF8StringEncoding];
+        id json = raw == nil ? nil : [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil];
+        if ([json isKindOfClass:[NSArray class]] || [json isKindOfClass:[NSDictionary class]]) {
+            MeheryCollectImages(urls, json);
+            return;
+        }
+    }
+    NSRegularExpression* links = [NSRegularExpression regularExpressionWithPattern:@"https?://[^\\s\\\"'<>\\]\\),]+" options:NSRegularExpressionCaseInsensitive error:nil];
+    NSArray<NSTextCheckingResult*>* matches = [links matchesInString:text options:0 range:NSMakeRange(0, text.length)];
+    for (NSTextCheckingResult* match in matches) {
+        [urls addObject:[text substringWithRange:match.range]];
+    }
+}
+
+static NSArray<NSString*>* MeheryImages(NSDictionary* data) {
+    NSMutableOrderedSet* urls = [NSMutableOrderedSet orderedSet];
+    NSMutableArray* keys = [@[@"images", @"image_urls", @"imageUrls", @"carousel_images", @"carouselImages", @"imageUrl", @"image_url", @"image", @"imageURL", @"fcm_options"] mutableCopy];
+    for (int slot = 1; slot <= 8; slot++) {
+        [keys addObject:[NSString stringWithFormat:@"image%d", slot]];
+        [keys addObject:[NSString stringWithFormat:@"image_%d", slot]];
+    }
+    for (NSString* key in keys) {
+        MeheryCollectImages(urls, data[key]);
+    }
+    return urls.array;
+}
+
+static void MeheryShow(NSDictionary* userInfo, NSString* title, NSString* body, NSArray<NSString*>* images, NSInteger index) {
+    if (images.count > 0) {
+        if (index < 0) index = 0;
+        if (index >= (NSInteger)images.count) index = images.count - 1;
+    }
+    NSMutableDictionary* info = userInfo ? [userInfo mutableCopy] : [NSMutableDictionary dictionary];
+    if (images.count > 0) {
+        info[@"mehery_images"] = images;
+        info[@"mehery_index"] = @(index);
+    }
+    UNMutableNotificationContent* content = [UNMutableNotificationContent new];
+    content.title = title;
+    content.body = body;
+    content.sound = [UNNotificationSound defaultSound];
+    info[@"mehery_local"] = @YES;
+    content.userInfo = info;
+    if (images.count > 1) {
+        content.categoryIdentifier = @"CAROUSEL";
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSMutableArray<UNNotificationAttachment*>* attachments = [NSMutableArray array];
+        for (NSUInteger imageIndex = 0; imageIndex < images.count; imageIndex++) {
+            NSString* imageUrl = images[imageIndex];
+            if (imageUrl.length == 0) {
+                continue;
+            }
+            NSLog(@"[MeheryPush] image %@", imageUrl);
+            NSURL* imageLink = [NSURL URLWithString:imageUrl];
+            if (imageLink == nil) {
+                NSString* encoded = [imageUrl stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]];
+                imageLink = encoded == nil ? nil : [NSURL URLWithString:encoded];
+            }
+            NSData* bytes = nil;
+            if (imageLink != nil) {
+                NSMutableURLRequest* imageRequest = [NSMutableURLRequest requestWithURL:imageLink cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:12];
+                [imageRequest setValue:@"Mozilla/5.0" forHTTPHeaderField:@"User-Agent"];
+                dispatch_semaphore_t gate = dispatch_semaphore_create(0);
+                __block NSData* downloaded = nil;
+                [[[NSURLSession sharedSession] dataTaskWithRequest:imageRequest completionHandler:^(NSData* data, NSURLResponse* response, NSError* error) {
+                    downloaded = data;
+                    if (downloaded.length == 0) {
+                        NSLog(@"[MeheryPush] image download failed %@", error.localizedDescription ?: @"");
+                    }
+                    dispatch_semaphore_signal(gate);
+                }] resume];
+                dispatch_semaphore_wait(gate, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)));
+                bytes = downloaded;
+            }
+            if (bytes.length < 8) {
+                continue;
+            }
+            const unsigned char* header = (const unsigned char*)bytes.bytes;
+            NSString* ext = @"jpg";
+            if (header[0] == 0x89 && header[1] == 0x50) {
+                ext = @"png";
+            } else if (header[0] == 'G' && header[1] == 'I' && header[2] == 'F') {
+                ext = @"gif";
+            }
+            NSString* path = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"mehery-%lu-%@.%@", (unsigned long)imageIndex, NSUUID.UUID.UUIDString, ext]];
+            if (![bytes writeToFile:path atomically:YES]) {
+                continue;
+            }
+            NSError* attachmentError = nil;
+            UNNotificationAttachment* attachment = [UNNotificationAttachment attachmentWithIdentifier:[NSString stringWithFormat:@"%lu", (unsigned long)imageIndex] URL:[NSURL fileURLWithPath:path] options:nil error:&attachmentError];
+            if (attachment != nil) {
+                [attachments addObject:attachment];
+            } else {
+                NSLog(@"[MeheryPush] image attach failed %@", attachmentError.localizedDescription ?: @"");
+            }
+        }
+        if (attachments.count > 0) {
+            content.attachments = attachments;
+            NSLog(@"[MeheryPush] images attached=%lu", (unsigned long)attachments.count);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+    NSMutableArray<UNNotificationAction*>* actions = [NSMutableArray array];
+    for (int slot = 1; slot <= 3; slot++) {
+        NSString* label = MeheryText(userInfo[[NSString stringWithFormat:@"title%d", slot]]);
+        if (label == nil) {
+            continue;
+        }
+        UNNotificationAction* action = [UNNotificationAction actionWithIdentifier:[NSString stringWithFormat:@"action%d", slot]
+                                                                            title:label
+                                                                          options:UNNotificationActionOptionForeground];
+        [actions addObject:action];
+    }
+    NSString* identifier = images.count > 1 ? @"mehery.carousel" : [NSString stringWithFormat:@"mehery.%@", NSUUID.UUID.UUIDString];
+    if (images.count > 1) {
+        content.categoryIdentifier = @"CAROUSEL";
+    }
+    void (^post)(void) = ^{
+        UNTimeIntervalNotificationTrigger* trigger = [UNTimeIntervalNotificationTrigger triggerWithTimeInterval:0.1 repeats:NO];
+        UNNotificationRequest* request = [UNNotificationRequest requestWithIdentifier:identifier content:content trigger:trigger];
+        [[UNUserNotificationCenter currentNotificationCenter] addNotificationRequest:request withCompletionHandler:^(NSError* error) {
+            if (error != nil) {
+                NSLog(@"[MeheryPush] show push failed %@", error);
+            }
+        }];
+    };
+    if (actions.count > 0) {
+        NSString* categoryId = images.count > 1 ? @"CAROUSEL" : [NSString stringWithFormat:@"mehery.push.%@", NSUUID.UUID.UUIDString];
+        UNNotificationCategory* category = [UNNotificationCategory categoryWithIdentifier:categoryId
+                                                                                  actions:actions
+                                                                        intentIdentifiers:@[]
+                                                                                  options:UNNotificationCategoryOptionNone];
+        content.categoryIdentifier = categoryId;
+        UNUserNotificationCenter* center = [UNUserNotificationCenter currentNotificationCenter];
+        [center getNotificationCategoriesWithCompletionHandler:^(NSSet<UNNotificationCategory*>* existing) {
+            NSMutableSet* categories = existing ? [existing mutableCopy] : [NSMutableSet set];
+            [categories addObject:category];
+            [center setNotificationCategories:categories];
+            post();
+        }];
+    } else {
+        post();
+    }
+    NSLog(@"[MeheryPush] showing push title=%@ buttons=%lu image=%@", title, (unsigned long)actions.count, content.attachments.count > 0 ? @"yes" : @"no");
+        });
+    });
+}
+
+static void MeheryHandleRemote(NSDictionary* userInfo) {
+    if (![userInfo isKindOfClass:[NSDictionary class]]) {
+        return;
+    }
+    if ([userInfo[@"mehery_local"] boolValue]) {
+        return;
+    }
+    NSLog(@"[MeheryPush] remote keys=%@", [[userInfo allKeys] componentsJoinedByString:@","]);
+    NSArray<NSString*>* images = MeheryImages(userInfo);
+    BOOL hasButton = MeheryText(userInfo[@"title1"]) != nil || MeheryText(userInfo[@"title2"]) != nil || MeheryText(userInfo[@"title3"]) != nil;
+    NSLog(@"[MeheryPush] image count=%lu buttons=%@", (unsigned long)images.count, hasButton ? @"yes" : @"no");
+    if (MeheryHasAlert(userInfo) && images.count == 0 && !hasButton) {
+        return;
+    }
+    NSString* title = MeheryFirst(userInfo, @[@"title", @"message1"]);
+    NSString* body = MeheryFirst(userInfo, @[@"body", @"message", @"message2"]);
+    if (title == nil && body == nil && images.count == 0) {
+        return;
+    }
+    if (title == nil) {
+        title = @"Notification";
+    }
+    if (body == nil) {
+        body = @"You have a new message";
+    }
+    if (MeheryDuplicate(title, body)) {
+        NSLog(@"[MeheryPush] skipped duplicate push title=%@", title);
+        return;
+    }
+    MeheryShow(userInfo, title, body, images, 0);
+}
+
+static void MeheryDidReceive(id self, SEL cmd, UIApplication* application, NSDictionary* userInfo, void (^completion)(UIBackgroundFetchResult)) {
+    if ([FIRApp defaultApp] != nil && [userInfo isKindOfClass:[NSDictionary class]]) {
+        [[FIRMessaging messaging] appDidReceiveMessage:userInfo];
+    }
+    MeheryHandleRemote(userInfo);
+    if (s_originalDidReceive != NULL) {
+        s_originalDidReceive(self, cmd, application, userInfo, completion);
+        return;
+    }
+    if (completion != nil) {
+        completion(UIBackgroundFetchResultNewData);
+    }
+}
+
+@interface MeheryPushDelegate : NSObject <UNUserNotificationCenterDelegate>
+@end
+
+@implementation MeheryPushDelegate
+
+- (void)userNotificationCenter:(UNUserNotificationCenter*)center
+       willPresentNotification:(UNNotification*)notification
+         withCompletionHandler:(void (^)(UNNotificationPresentationOptions))completionHandler {
+    NSDictionary* info = notification.request.content.userInfo;
+    UNNotificationPresentationOptions shown = UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionSound | UNNotificationPresentationOptionList;
+    if (@available(iOS 14.0, *)) {
+        shown = UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionSound | UNNotificationPresentationOptionList;
+    } else {
+        shown = UNNotificationPresentationOptionAlert | UNNotificationPresentationOptionSound;
+    }
+    if ([info isKindOfClass:[NSDictionary class]] && [info[@"mehery_local"] boolValue]) {
+        completionHandler(shown);
+        return;
+    }
+    if ([info isKindOfClass:[NSDictionary class]]) {
+        NSLog(@"[MeheryPush] will present keys=%@", [[info allKeys] componentsJoinedByString:@","]);
+        if ([FIRApp defaultApp] != nil) {
+            [[FIRMessaging messaging] appDidReceiveMessage:info];
+        }
+        BOOL rich = MeheryImages(info).count > 0 || MeheryText(info[@"title1"]) != nil || MeheryText(info[@"title2"]) != nil || MeheryText(info[@"title3"]) != nil;
+        MeheryHandleRemote(info);
+        if (rich) {
+            completionHandler(UNNotificationPresentationOptionNone);
+            return;
+        }
+    }
+    if (@available(iOS 14.0, *)) {
+        completionHandler(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionSound | UNNotificationPresentationOptionList);
+    } else {
+        completionHandler(UNNotificationPresentationOptionAlert | UNNotificationPresentationOptionSound);
+    }
+}
+
+- (void)userNotificationCenter:(UNUserNotificationCenter*)center
+didReceiveNotificationResponse:(UNNotificationResponse*)response
+         withCompletionHandler:(void (^)(void))completionHandler {
+    NSDictionary* info = response.notification.request.content.userInfo;
+    NSString* action = response.actionIdentifier;
+    NSArray* images = [info[@"mehery_images"] isKindOfClass:[NSArray class]] ? info[@"mehery_images"] : nil;
+    NSInteger index = [info[@"mehery_index"] respondsToSelector:@selector(integerValue)] ? [info[@"mehery_index"] integerValue] : 0;
+    if (([action isEqualToString:@"mehery.prev"] || [action isEqualToString:@"mehery.next"]) && images.count > 1) {
+        index = [action isEqualToString:@"mehery.next"] ? (index + 1) % images.count : (index - 1 + images.count) % images.count;
+        NSString* title = MeheryFirst(info, @[@"title", @"message1"]) ?: response.notification.request.content.title;
+        NSString* body = MeheryFirst(info, @[@"body", @"message", @"message2"]) ?: response.notification.request.content.body;
+        if (title != nil) {
+            NSRegularExpression* counter = [NSRegularExpression regularExpressionWithPattern:@"\\s*\\(\\d+/\\d+\\)\\s*$" options:0 error:nil];
+            title = [counter stringByReplacingMatchesInString:title options:0 range:NSMakeRange(0, title.length) withTemplate:@""];
+        }
+        MeheryShow(info, title, body, images, index);
+        completionHandler();
+        return;
+    }
+    NSString* url = nil;
+    if ([action isEqualToString:@"action1"] || [action isEqualToString:@"action2"] || [action isEqualToString:@"action3"]) {
+        NSString* slot = [action stringByReplacingOccurrencesOfString:@"action" withString:@""];
+        NSString* label = MeheryText(info[[NSString stringWithFormat:@"title%@", slot]]);
+        NSString* machine = MeheryFirst(info, @[
+            [NSString stringWithFormat:@"action%@", slot],
+            [NSString stringWithFormat:@"button_id%@", slot]
+        ]);
+        url = MeheryText(info[[NSString stringWithFormat:@"url%@", slot]]);
+        MeheryTrackPush(info, @"cta", label, machine);
+    } else if ([action isEqualToString:UNNotificationDefaultActionIdentifier]) {
+        url = MeheryOpenDestination(info);
+        MeheryTrackPush(info, @"opened", url, nil);
+    }
+    MeheryOpenDestinationNow(url);
+    completionHandler();
+}
+
+@end
+
+static MeheryPushDelegate* s_delegate;
+
+static void MeheryInstallDelegate(void) {
+    if (s_delegate == nil) {
+        s_delegate = [MeheryPushDelegate new];
+    }
+    [UNUserNotificationCenter currentNotificationCenter].delegate = s_delegate;
+}
+
+static void MeheryInstallHooks(void) {
+    Class cls = NSClassFromString(@"UnityAppController");
+    if (cls == Nil) {
+        return;
+    }
+    SEL tokenSel = @selector(application:didRegisterForRemoteNotificationsWithDeviceToken:);
+    Method tokenMethod = class_getInstanceMethod(cls, tokenSel);
+    if (tokenMethod != NULL) {
+        s_originalDidRegister = (void (*)(id, SEL, UIApplication*, NSData*))method_getImplementation(tokenMethod);
+    }
+    if (!class_addMethod(cls, tokenSel, (IMP)MeheryDidRegister, "v@:@@")) {
+        method_setImplementation(tokenMethod, (IMP)MeheryDidRegister);
+    }
+
+    SEL receiveSel = @selector(application:didReceiveRemoteNotification:fetchCompletionHandler:);
+    Method receiveMethod = class_getInstanceMethod(cls, receiveSel);
+    if (receiveMethod != NULL) {
+        s_originalDidReceive = (void (*)(id, SEL, UIApplication*, NSDictionary*, void (^)(UIBackgroundFetchResult)))method_getImplementation(receiveMethod);
+    }
+    if (!class_addMethod(cls, receiveSel, (IMP)MeheryDidReceive, "v@:@@?")) {
+        method_setImplementation(receiveMethod, (IMP)MeheryDidReceive);
+    }
+}
+
+__attribute__((constructor))
+static void MeheryInstallTokenHook(void) {
+    MeheryInstallDelegate();
+    MeheryInstallHooks();
+    [[UIDevice currentDevice] beginGeneratingDeviceOrientationNotifications];
+}
+
+extern "C" void MeherySetTrackContext(const char* server, const char* deviceId, const char* userId, const char* profileId, const char* sessionId, const char* channelId) {
+    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+    [defaults setObject:server == NULL ? @"" : [NSString stringWithUTF8String:server] forKey:@"mehery_server_url"];
+    [defaults setObject:deviceId == NULL ? @"" : [NSString stringWithUTF8String:deviceId] forKey:@"mehery_device_id"];
+    [defaults setObject:userId == NULL ? @"" : [NSString stringWithUTF8String:userId] forKey:@"mehery_user_id"];
+    [defaults setObject:profileId == NULL ? @"" : [NSString stringWithUTF8String:profileId] forKey:@"mehery_p_id"];
+    [defaults setObject:sessionId == NULL ? @"" : [NSString stringWithUTF8String:sessionId] forKey:@"mehery_session_id"];
+    [defaults setObject:channelId == NULL ? @"" : [NSString stringWithUTF8String:channelId] forKey:@"mehery_channel_id"];
+}
+
+extern "C" void MeheryClearPendingOpen(void) {
+    [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"mehery_pending_open"];
+}
+
+@interface MeheryInAppView : UIView <WKNavigationDelegate, WKScriptMessageHandler>
+@end
+
+static CGRect MeheryInAppFrame(UIView* host, NSString* kind, NSString* align);
+
+@interface MeheryExpandIcon : UIView
+@end
+
+@implementation MeheryExpandIcon
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self == nil) {
+        return nil;
+    }
+    self.backgroundColor = UIColor.clearColor;
+    self.userInteractionEnabled = YES;
+    return self;
+}
+
+- (void)drawRect:(CGRect)rect {
+    CGFloat size = MIN(rect.size.width, rect.size.height);
+    UIBezierPath* box = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, size, size) cornerRadius:size * 0.16];
+    [[UIColor colorWithWhite:0.07 alpha:1] setFill];
+    [box fill];
+    UIBezierPath* glyph = [UIBezierPath bezierPath];
+    CGFloat pad = size * 0.28;
+    CGFloat right = size - pad;
+    CGFloat top = pad;
+    [glyph moveToPoint:CGPointMake(pad, pad + size * 0.16)];
+    [glyph addLineToPoint:CGPointMake(pad, right)];
+    [glyph addLineToPoint:CGPointMake(right, right)];
+    [glyph addLineToPoint:CGPointMake(right, pad + size * 0.28)];
+    [glyph moveToPoint:CGPointMake(size * 0.46, size * 0.54)];
+    [glyph addLineToPoint:CGPointMake(right, top)];
+    [glyph moveToPoint:CGPointMake(size * 0.58, top)];
+    [glyph addLineToPoint:CGPointMake(right, top)];
+    [glyph addLineToPoint:CGPointMake(right, size * 0.42)];
+    glyph.lineWidth = MAX(2, size * 0.08);
+    glyph.lineCapStyle = kCGLineCapRound;
+    glyph.lineJoinStyle = kCGLineJoinRound;
+    [[UIColor whiteColor] setStroke];
+    [glyph stroke];
+}
+
+@end
+
+static UIColor* MeheryParseColor(NSString* text, UIColor* fallback) {
+    if (text.length == 0) {
+        return fallback;
+    }
+    NSString* hex = text;
+    if ([hex hasPrefix:@"0x"] || [hex hasPrefix:@"0X"]) {
+        hex = [hex substringFromIndex:2];
+    } else if ([hex hasPrefix:@"#"]) {
+        hex = [hex substringFromIndex:1];
+    }
+    if (hex.length == 8) {
+        hex = [hex substringFromIndex:2];
+    }
+    unsigned int value = 0;
+    NSScanner* scanner = [NSScanner scannerWithString:hex];
+    if (hex.length == 6 && [scanner scanHexInt:&value]) {
+        return [UIColor colorWithRed:((value >> 16) & 0xff) / 255.0 green:((value >> 8) & 0xff) / 255.0 blue:(value & 0xff) / 255.0 alpha:1];
+    }
+    return fallback;
+}
+
+static NSString* MeheryBannerPage(NSString* html, NSString* align) {
+    NSString* page = html ?: @"";
+    NSString* place = [align containsString:@"bottom"] ? @"banner-bottom" : @"banner-top";
+    page = [page stringByReplacingOccurrencesOfString:@"[[ALIGN]]" withString:place];
+    NSString* css = @"<style id=\"mesend-banner-overrides\">"
+        "html,body{margin:0;padding:0;height:100%;background:transparent !important;background-color:transparent !important;}"
+        ".preview-wrapper,.pop-up-dimensions{background:transparent !important;background-color:transparent !important;"
+        "box-shadow:none !important;position:static !important;inset:auto !important;transform:none !important;"
+        "margin:0 !important;padding:0 !important;width:100% !important;max-width:100% !important;}"
+        ".banner-wrapper{box-shadow:none !important;position:static !important;inset:auto !important;"
+        "transform:none !important;margin:0 !important;padding:0 8px 0 16px !important;width:100% !important;max-width:100% !important;"
+        "min-height:100% !important;display:flex !important;flex-direction:row !important;align-items:center !important;box-sizing:border-box !important;}"
+        ".banner-text{box-shadow:none !important;position:static !important;inset:auto !important;"
+        "transform:none !important;margin:0 !important;padding:0 !important;display:flex !important;flex-direction:column !important;justify-content:center !important;}"
+        ".banner-image,.banner-media-item,img.banner-image{flex:0 0 auto !important;height:72px !important;width:auto !important;max-width:96px !important;object-fit:contain !important;}"
+        ".close,.close-btn,.btn-close,.banner-close,.cross,[data-close],[data-dismiss]{display:none !important;}"
+        "</style>";
+    NSRange head = [page rangeOfString:@"<head>" options:NSCaseInsensitiveSearch];
+    if (head.location != NSNotFound) {
+        return [page stringByReplacingCharactersInRange:head withString:[@"<head>" stringByAppendingString:css]];
+    }
+    NSRange htmlTag = [page rangeOfString:@"<html" options:NSCaseInsensitiveSearch];
+    if (htmlTag.location != NSNotFound) {
+        NSRange end = [page rangeOfString:@">" options:0 range:NSMakeRange(htmlTag.location, page.length - htmlTag.location)];
+        if (end.location != NSNotFound) {
+            NSString* headBlock = [NSString stringWithFormat:@"><head>%@</head>", css];
+            return [page stringByReplacingCharactersInRange:end withString:headBlock];
+        }
+    }
+    return [NSString stringWithFormat:@"<!DOCTYPE html><html><head><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">%@</head><body>%@</body></html>", css, page];
+}
+
+static NSString* MeheryFirstImageURL(NSString* html) {
+    if (html.length == 0 || [html rangeOfString:@"<video" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+        return nil;
+    }
+    NSString* text = [html stringByReplacingOccurrencesOfString:@"&quot;" withString:@"\""];
+    text = [text stringByReplacingOccurrencesOfString:@"&#34;" withString:@"\""];
+    text = [text stringByReplacingOccurrencesOfString:@"&amp;" withString:@"&"];
+    NSRegularExpression* css = [NSRegularExpression regularExpressionWithPattern:@"url\\([\"']?(https?://[^\"')]+)" options:NSRegularExpressionCaseInsensitive error:nil];
+    NSTextCheckingResult* hit = [css firstMatchInString:text options:0 range:NSMakeRange(0, text.length)];
+    if (hit.numberOfRanges > 1) {
+        return [text substringWithRange:[hit rangeAtIndex:1]];
+    }
+    NSRegularExpression* src = [NSRegularExpression regularExpressionWithPattern:@"src=[\"'](https?://[^\"']+)" options:NSRegularExpressionCaseInsensitive error:nil];
+    hit = [src firstMatchInString:text options:0 range:NSMakeRange(0, text.length)];
+    if (hit.numberOfRanges > 1) {
+        return [text substringWithRange:[hit rangeAtIndex:1]];
+    }
+    return nil;
+}
+
+static UIImage* MeheryUprightImage(UIImage* source);
+
+static CGRect MeheryFitRect(CGSize image, CGRect area) {
+    if (image.width < 1.0 || image.height < 1.0 || area.size.width < 1.0 || area.size.height < 1.0) {
+        return area;
+    }
+    CGFloat scale = MIN(area.size.width / image.width, area.size.height / image.height);
+    CGFloat width = floor(image.width * scale);
+    CGFloat height = floor(image.height * scale);
+    return CGRectMake(floor(area.origin.x + (area.size.width - width) * 0.5), floor(area.origin.y + (area.size.height - height) * 0.5), width, height);
+}
+
+@implementation MeheryInAppView {
+    WKWebView* _web;
+    UIButton* _backdrop;
+    UIButton* _pipHit;
+    UIButton* _expandClose;
+    UIButton* _bannerClose;
+    UIImageView* _photo;
+    MeheryExpandIcon* _expandIcon;
+    NSString* _html;
+    NSString* _kind;
+    NSString* _align;
+    BOOL _didLoad;
+    BOOL _didClose;
+    BOOL _tapOutside;
+    BOOL _expanded;
+    NSTimeInterval _appearedAt;
+}
+
+- (instancetype)initWithHtml:(NSString*)html kind:(NSString*)kind align:(NSString*)align cross:(NSString*)cross crossBg:(NSString*)crossBg crossBorder:(NSString*)crossBorder {
+    self = [super initWithFrame:CGRectZero];
+    if (self == nil) {
+        return nil;
+    }
+    self.backgroundColor = UIColor.clearColor;
+    _html = html ?: @"";
+    _kind = kind ?: @"";
+    _align = align ?: @"";
+    _tapOutside = [_kind isEqualToString:@"tooltip"] || [_kind isEqualToString:@"floater"] || [_kind isEqualToString:@"bottomsheet"] || [_kind isEqualToString:@"banner"];
+    _backdrop = [UIButton buttonWithType:UIButtonTypeCustom];
+    if ([_kind isEqualToString:@"roadblock"]) {
+        self.backgroundColor = UIColor.blackColor;
+        _backdrop.backgroundColor = UIColor.blackColor;
+    } else {
+        _backdrop.backgroundColor = [_kind isEqualToString:@"bottomsheet"] ? [UIColor colorWithWhite:0 alpha:0.45] : UIColor.clearColor;
+    }
+    [_backdrop addTarget:self action:@selector(backdropTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self addSubview:_backdrop];
+    WKUserContentController* controller = [WKUserContentController new];
+    [controller addScriptMessageHandler:self name:@"InAppChannel"];
+    WKWebViewConfiguration* configuration = [WKWebViewConfiguration new];
+    configuration.userContentController = controller;
+    configuration.allowsInlineMediaPlayback = YES;
+    configuration.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
+    _web = [[WKWebView alloc] initWithFrame:CGRectZero configuration:configuration];
+    _web.navigationDelegate = self;
+    _web.opaque = NO;
+    _web.backgroundColor = UIColor.clearColor;
+    _web.scrollView.backgroundColor = UIColor.clearColor;
+    if (@available(iOS 15.0, *)) {
+        _web.underPageBackgroundColor = UIColor.clearColor;
+    }
+    _web.scrollView.bounces = NO;
+    _web.scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    if ([_kind isEqualToString:@"pip"]) {
+        _web.scrollView.scrollEnabled = NO;
+        _web.layer.cornerRadius = 16;
+        _web.clipsToBounds = YES;
+        _photo = [[UIImageView alloc] initWithFrame:CGRectZero];
+        _photo.contentMode = UIViewContentModeScaleAspectFit;
+        _photo.clipsToBounds = YES;
+        _photo.layer.cornerRadius = 16;
+        _photo.backgroundColor = UIColor.blackColor;
+        _photo.hidden = YES;
+        _appearedAt = [NSProcessInfo processInfo].systemUptime;
+        [self addSubview:_photo];
+        _expandIcon = [[MeheryExpandIcon alloc] initWithFrame:CGRectMake(0, 0, 20, 20)];
+        _expandIcon.hidden = YES;
+        [_expandIcon addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(pipTapped)]];
+        [self addSubview:_expandIcon];
+        _expandClose = [UIButton buttonWithType:UIButtonTypeSystem];
+        _expandClose.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
+        [_expandClose setTitle:@"×" forState:UIControlStateNormal];
+        [_expandClose setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+        _expandClose.titleLabel.font = [UIFont systemFontOfSize:18 weight:UIFontWeightSemibold];
+        _expandClose.layer.cornerRadius = 14;
+        _expandClose.clipsToBounds = YES;
+        _expandClose.hidden = YES;
+        [_expandClose addTarget:self action:@selector(closeTapped) forControlEvents:UIControlEventTouchUpInside];
+        [self addSubview:_expandClose];
+    }
+    if ([_kind isEqualToString:@"banner"]) {
+        _web.scrollView.scrollEnabled = NO;
+    }
+    [self addSubview:_web];
+    if ([_kind isEqualToString:@"banner"] || [_kind isEqualToString:@"roadblock"]) {
+        _bannerClose = [UIButton buttonWithType:UIButtonTypeCustom];
+        UIColor* icon = MeheryParseColor(cross, UIColor.whiteColor);
+        UIColor* background = MeheryParseColor(crossBg, [UIColor colorWithWhite:0 alpha:0.54]);
+        _bannerClose.backgroundColor = background;
+        [_bannerClose setTitle:@"×" forState:UIControlStateNormal];
+        [_bannerClose setTitleColor:icon forState:UIControlStateNormal];
+        _bannerClose.titleLabel.font = [UIFont systemFontOfSize:[_kind isEqualToString:@"roadblock"] ? 12 : 16 weight:UIFontWeightRegular];
+        _bannerClose.layer.cornerRadius = 12;
+        _bannerClose.clipsToBounds = YES;
+        UIColor* border = MeheryParseColor(crossBorder, nil);
+        if (crossBorder.length > 0 && border != nil) {
+            _bannerClose.layer.borderWidth = 1;
+            _bannerClose.layer.borderColor = border.CGColor;
+        }
+        [_bannerClose addTarget:self action:@selector(closeTapped) forControlEvents:UIControlEventTouchUpInside];
+        [self addSubview:_bannerClose];
+    }
+    return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    _backdrop.frame = self.bounds;
+    if (_expanded && [_kind isEqualToString:@"pip"]) {
+        self.backgroundColor = UIColor.blackColor;
+        _backdrop.backgroundColor = UIColor.blackColor;
+        _web.frame = self.bounds;
+        _web.layer.cornerRadius = 0;
+        _photo.frame = self.bounds;
+        _photo.layer.cornerRadius = 0;
+        _photo.contentMode = UIViewContentModeScaleAspectFit;
+        _photo.backgroundColor = UIColor.blackColor;
+        _expandIcon.hidden = YES;
+        _expandClose.hidden = NO;
+        _expandClose.frame = CGRectMake(self.bounds.size.width - 48, 16, 28, 28);
+        [self bringSubviewToFront:_photo];
+        [self bringSubviewToFront:_expandClose];
+    } else {
+        _web.frame = MeheryInAppFrame(self, _kind, _align);
+        _photo.frame = _web.frame;
+        _photo.layer.cornerRadius = 16;
+        _photo.contentMode = UIViewContentModeScaleAspectFit;
+        _expandIcon.hidden = _photo == nil || _photo.hidden;
+        _expandIcon.frame = CGRectMake(CGRectGetMaxX(_web.frame) - 26, CGRectGetMinY(_web.frame) + 6, 20, 20);
+        if (_photo != nil) {
+            [self bringSubviewToFront:_photo];
+        }
+        if (_expandIcon != nil) {
+            [self bringSubviewToFront:_expandIcon];
+        }
+        if (_bannerClose != nil) {
+            if ([_kind isEqualToString:@"roadblock"]) {
+                CGFloat top = self.safeAreaInsets.top + 8;
+                _bannerClose.frame = CGRectMake(self.bounds.size.width - 40, top, 24, 24);
+            } else {
+                _bannerClose.frame = CGRectMake(CGRectGetMaxX(_web.frame) - 28, CGRectGetMinY(_web.frame) + 4, 24, 24);
+            }
+            [self bringSubviewToFront:_bannerClose];
+        }
+    }
+    if (self.window != nil && _web.frame.size.width > 1 && _web.frame.size.height > 1) {
+        [self loadIfNeeded];
+    }
+}
+
+- (void)pipTapped {
+    if ([NSProcessInfo processInfo].systemUptime - _appearedAt < 0.6) {
+        return;
+    }
+    _expanded = YES;
+    _pipHit.hidden = YES;
+    [self setNeedsLayout];
+}
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (self.window != nil && self.bounds.size.width > 1 && self.bounds.size.height > 1) {
+        [self loadIfNeeded];
+    }
+}
+
+- (void)loadIfNeeded {
+    if (_didLoad) {
+        return;
+    }
+    _didLoad = YES;
+    if ([_kind isEqualToString:@"pip"]) {
+        NSString* imageUrl = MeheryFirstImageURL(_html);
+        NSURL* url = imageUrl.length > 0 ? [NSURL URLWithString:imageUrl] : nil;
+        if (url != nil) {
+            _photo.hidden = NO;
+            _photo.backgroundColor = UIColor.blackColor;
+            _web.hidden = YES;
+            _expandIcon.hidden = NO;
+            [self setNeedsLayout];
+            __weak MeheryInAppView* weakSelf = self;
+            [[[NSURLSession sharedSession] dataTaskWithURL:url completionHandler:^(NSData* data, NSURLResponse* response, NSError* error) {
+                (void)response;
+                (void)error;
+                UIImage* image = data.length > 0 ? MeheryUprightImage([UIImage imageWithData:data]) : nil;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    MeheryInAppView* view = weakSelf;
+                    if (view == nil) {
+                        return;
+                    }
+                    if (image == nil) {
+                        view->_web.hidden = NO;
+                        view->_photo.hidden = YES;
+                        view->_expandIcon.hidden = YES;
+                        [view loadPage];
+                        return;
+                    }
+                    view->_photo.image = image;
+                    if (view.superview != nil) {
+                        view.layer.zPosition = 2000;
+                        [view.superview bringSubviewToFront:view];
+                    }
+                    [view setNeedsLayout];
+                });
+            }] resume];
+            return;
+        }
+    }
+    [self loadPage];
+}
+
+- (void)loadPage {
+    NSString* page = _html ?: @"";
+    if ([_kind isEqualToString:@"banner"]) {
+        page = MeheryBannerPage(page, _align);
+    } else if ([page rangeOfString:@"<html" options:NSCaseInsensitiveSearch].location == NSNotFound) {
+        page = [NSString stringWithFormat:@"<!DOCTYPE html><html><head><meta name=\"viewport\" content=\"width=device-width, initial-scale=1, maximum-scale=1\"><style>html,body{margin:0;padding:0;width:100%%;height:100%%;background:transparent;}</style></head><body>%@</body></html>", page];
+    }
+    [_web loadHTMLString:page baseURL:[NSURL URLWithString:@"https://localhost/"]];
+}
+
+- (void)closeTapped {
+    if (_didClose) {
+        return;
+    }
+    _didClose = YES;
+    UnitySendMessage("MeheryPush", "OnInAppClosed", "");
+    [self removeFromSuperview];
+}
+
+- (void)backdropTapped {
+    if (_tapOutside) {
+        [self closeTapped];
+    }
+}
+
+- (void)userContentController:(WKUserContentController*)userContentController didReceiveScriptMessage:(WKScriptMessage*)message {
+    [self closeTapped];
+}
+
+- (void)webView:(WKWebView*)webView didFinishNavigation:(WKNavigation*)navigation {
+    NSString* script = @"(function(){document.addEventListener('click',function(e){var t=e.target;if(!t||!t.closest)return;if(t.closest('.close,.close-btn,.btn-close,.banner-close,.cross,[data-close]')){e.preventDefault();if(window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.InAppChannel){window.webkit.messageHandlers.InAppChannel.postMessage('close');}}},true);})();";
+    if ([_kind isEqualToString:@"banner"]) {
+        script = [script stringByAppendingString:@"(function(){var nodes=document.querySelectorAll('.close,.close-btn,.btn-close,.banner-close,.cross,[data-close],[data-dismiss]');for(var i=0;i<nodes.length;i++){nodes[i].style.setProperty('display','none','important');}})();"];
+    }
+    if ([_kind isEqualToString:@"pip"]) {
+        script = [script stringByAppendingString:@"(function(){var images=document.querySelectorAll('img,video');for(var i=0;i<images.length;i++){images[i].style.objectFit='contain';images[i].style.width='100%';images[i].style.height='100%';}})();"];
+    }
+    if ([_kind isEqualToString:@"roadblock"]) {
+        script = [script stringByAppendingString:@"(function(){document.addEventListener('click',function(e){var t=e.target;if(!t||!t.closest)return;var button=t.closest('button.cta');if(!button)return;e.preventDefault();if(window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.InAppChannel){window.webkit.messageHandlers.InAppChannel.postMessage('close');}},true);})();"];
+    }
+    [webView evaluateJavaScript:script completionHandler:nil];
+}
+
+- (void)webView:(WKWebView*)webView decidePolicyForNavigationAction:(WKNavigationAction*)navigationAction decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
+    NSURL* url = navigationAction.request.URL;
+    if (navigationAction.navigationType == WKNavigationTypeLinkActivated && [url.scheme hasPrefix:@"http"]) {
+        UnitySendMessage("MeheryPush", "OnInAppLink", url.absoluteString.UTF8String);
+        decisionHandler(WKNavigationActionPolicyCancel);
+        [self removeFromSuperview];
+        return;
+    }
+    decisionHandler(WKNavigationActionPolicyAllow);
+}
+
+@end
+
+static MeheryInAppView* s_inApp;
+
+extern "C" UIView* UnityGetGLView(void);
+
+static UIImage* MeheryUprightImage(UIImage* source) {
+    if (source == nil || source.imageOrientation == UIImageOrientationUp) {
+        return source;
+    }
+    UIGraphicsBeginImageContextWithOptions(source.size, NO, source.scale);
+    [source drawInRect:CGRectMake(0, 0, source.size.width, source.size.height)];
+    UIImage* image = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return image ?: source;
+}
+
+static CGAffineTransform MeheryContentRotation(int orient) {
+    if (orient == 2) return CGAffineTransformMakeRotation((CGFloat)M_PI);
+    if (orient == 3) return CGAffineTransformMakeRotation((CGFloat)M_PI_2);
+    if (orient == 4) return CGAffineTransformMakeRotation((CGFloat)-M_PI_2);
+    return CGAffineTransformIdentity;
+}
+
+static int MeheryHold(UIView* host) {
+    [[UIDevice currentDevice] beginGeneratingDeviceOrientationNotifications];
+    UIDeviceOrientation device = UIDevice.currentDevice.orientation;
+    if (device == UIDeviceOrientationLandscapeLeft) return 3;
+    if (device == UIDeviceOrientationLandscapeRight) return 4;
+    if (device == UIDeviceOrientationPortraitUpsideDown) return 2;
+    if (device == UIDeviceOrientationPortrait) return 1;
+    int unity = (int)UnityCurrentOrientation();
+    if (unity == 2 || unity == 3 || unity == 4) return unity;
+    UIWindow* window = host.window;
+    if (window.windowScene != nil) {
+        UIInterfaceOrientation face = window.windowScene.interfaceOrientation;
+        if (face == UIInterfaceOrientationLandscapeRight) return 3;
+        if (face == UIInterfaceOrientationLandscapeLeft) return 4;
+        if (face == UIInterfaceOrientationPortraitUpsideDown) return 2;
+    }
+    return 1;
+}
+
+static void MeheryPlaceOnScreen(UIView* view, UIView* gl) {
+    UIWindow* window = gl.window;
+    if (window == nil) {
+        for (UIScene* scene in UIApplication.sharedApplication.connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow* candidate in ((UIWindowScene*)scene).windows) {
+                if (candidate.isKeyWindow) window = candidate;
+            }
+        }
+    }
+    UIView* host = window != nil ? window : gl;
+    CGPoint center = CGPointMake(CGRectGetMidX(host.bounds), CGRectGetMidY(host.bounds));
+    view.transform = CGAffineTransformIdentity;
+    BOOL hostLandscape = host.bounds.size.width > host.bounds.size.height + 1.0;
+    int hold = MeheryHold(host);
+    if (!hostLandscape && hold != 1) {
+        view.transform = MeheryContentRotation(hold);
+        view.bounds = CGRectMake(0, 0, host.bounds.size.height, host.bounds.size.width);
+    } else {
+        view.bounds = host.bounds;
+    }
+    [host addSubview:view];
+    view.center = center;
+    view.layer.zPosition = 2000;
+    [host bringSubviewToFront:view];
+    NSLog(@"[MeheryPush] place hold=%d host=%@ bounds=%@", hold, NSStringFromCGRect(host.bounds), NSStringFromCGRect(view.bounds));
+}
+
+static CGRect MeheryInAppFrame(UIView* host, NSString* kind, NSString* align) {
+    CGRect bounds = host.bounds;
+    CGFloat width = bounds.size.width;
+    CGFloat height = bounds.size.height;
+    CGFloat top = host.safeAreaInsets.top;
+    if ([kind isEqualToString:@"tooltip"] || [kind isEqualToString:@"floater"]) {
+        CGFloat cardWidth = MIN(280, width - 24);
+        CGFloat cardHeight = 160;
+        CGFloat margin = 12;
+        CGFloat x = width - cardWidth - margin;
+        CGFloat y = top + margin;
+        if ([align containsString:@"left"]) x = margin;
+        else if (![align containsString:@"right"]) x = (width - cardWidth) * 0.5f;
+        if ([align containsString:@"bottom"]) y = height - cardHeight - margin;
+        else if (![align containsString:@"top"] && [align containsString:@"center"]) y = (height - cardHeight) * 0.5f;
+        return CGRectMake(x, y, cardWidth, cardHeight);
+    }
+    if ([kind isEqualToString:@"banner"]) {
+        CGFloat bannerTop = width > height ? 0 : top;
+        return CGRectMake(0, bannerTop, width, 100);
+    }
+    if ([kind isEqualToString:@"pip"]) {
+        CGFloat cardWidth = 120;
+        CGFloat cardHeight = 200;
+        CGFloat margin = 12;
+        CGFloat x = width - cardWidth - margin;
+        CGFloat y = height - cardHeight - margin;
+        if ([align containsString:@"left"]) x = margin;
+        else if (![align containsString:@"right"]) x = (width - cardWidth) * 0.5f;
+        if ([align containsString:@"top"]) y = top + margin;
+        else if (![align containsString:@"bottom"]) y = (height - cardHeight) * 0.5f;
+        return CGRectMake(x, y, cardWidth, cardHeight);
+    }
+    if ([kind isEqualToString:@"bottomsheet"]) {
+        return CGRectMake(0, height * 0.4f, width, height * 0.6f);
+    }
+    return bounds;
+}
+
+extern "C" void MeheryHideInApp(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [s_inApp removeFromSuperview];
+        s_inApp = nil;
+    });
+}
+
+extern "C" void MeheryShowInApp(const char* kind, const char* html, const char* align, const char* cross, const char* crossBg, const char* crossBorder) {
+    NSString* kindText = kind == NULL ? @"" : [NSString stringWithUTF8String:kind];
+    NSString* htmlText = html == NULL ? @"" : [NSString stringWithUTF8String:html];
+    NSString* alignText = align == NULL ? @"" : [NSString stringWithUTF8String:align];
+    NSString* crossText = cross == NULL ? @"" : [NSString stringWithUTF8String:cross];
+    NSString* crossBgText = crossBg == NULL ? @"" : [NSString stringWithUTF8String:crossBg];
+    NSString* crossBorderText = crossBorder == NULL ? @"" : [NSString stringWithUTF8String:crossBorder];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIView* gl = UnityGetGLView();
+        if (gl == nil || htmlText.length == 0) {
+            NSLog(@"[MeheryPush] in-app skipped host=%@ html=%lu", gl, (unsigned long)htmlText.length);
+            return;
+        }
+        [s_inApp removeFromSuperview];
+        MeheryInAppView* view = [[MeheryInAppView alloc] initWithHtml:htmlText kind:kindText align:alignText cross:crossText crossBg:crossBgText crossBorder:crossBorderText];
+        MeheryPlaceOnScreen(view, gl);
+        s_inApp = view;
+        NSLog(@"[MeheryPush] in-app kind=%@ bounds=%@ orient=%d html=%lu", kindText, NSStringFromCGRect(view.bounds), (int)UnityCurrentOrientation(), (unsigned long)htmlText.length);
+    });
+}
+
+extern "C" void MeheryRequestPushPermission(void) {
+    MeheryInstallDelegate();
+    NSString* pending = [[NSUserDefaults standardUserDefaults] stringForKey:@"mehery_pending_open"];
+    if (pending.length > 0) {
+        [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"mehery_pending_open"];
+        UnitySendMessage("MeheryPush", "OnNotificationOpen", pending.UTF8String);
+    }
+    UNUserNotificationCenter* center = [UNUserNotificationCenter currentNotificationCenter];
+    [center requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionBadge | UNAuthorizationOptionSound)
+                           completionHandler:^(BOOL granted, NSError* error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[UIApplication sharedApplication] registerForRemoteNotifications];
+        });
+    }];
+}

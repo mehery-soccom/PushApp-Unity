@@ -1,0 +1,19 @@
+{
+  "name": "pushapp.uge",
+  "version": "0.1.0",
+  "displayName": "Mehery PushApp",
+  "description": "Unity SDK for Mehery PushApp. Register the device, log a player in, send events, show in-app messages, and display notifications on Android and iOS. The customer sets the channel id as Identifier.",
+  "unity": "2021.3",
+  "documentationUrl": "https://docs.mehery.com/guide/pushapp/",
+  "keywords": ["mehery", "push", "notifications"],
+  "author": {
+    "name": "Mehery"
+  },
+  "samples": [
+    {
+      "displayName": "Basic push",
+      "description": "Register the device, log in a player, and send a page event.",
+      "path": "Samples~/Basic"
+    }
+  ]
+}
