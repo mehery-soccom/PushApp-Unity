@@ -34,7 +34,7 @@ One-time project configuration before writing SDK integration code.
 
 ## 1.1 Dependencies
 
-Add the package in Unity **Window → Package Manager → + → Add package from git URL**:
+This repository is **private**. Ask Mehery for GitHub access before installing. After you have access, add the package in Unity **Window → Package Manager → + → Add package from git URL**:
 
 ```text
 https://github.com/mehery-soccom/PushApp-Unity.git#v0.1.0
@@ -43,7 +43,7 @@ https://github.com/mehery-soccom/PushApp-Unity.git#v0.1.0
 Package name: `pushapp.uge`  
 Package version: `0.1.0`
 
-For a local clone, choose **Add package from disk** and select this folder’s `package.json`.
+Your GitHub account must be able to read this repo (Unity uses your local Git credentials). For a local clone you already have, choose **Add package from disk** and select this folder’s `package.json`.
 
 Also add the [Firebase Unity SDK](https://firebase.google.com/docs/unity/setup) with **Firebase Messaging** enabled. The PushApp package does not bundle Firebase.
 
