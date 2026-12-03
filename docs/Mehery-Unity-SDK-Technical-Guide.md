@@ -12,6 +12,8 @@ The SDK is a Unity package named `pushapp.uge`. Your game talks to it in C#. The
 
 Unity **2021.3 or newer** is required. Push tokens exist only on a real Android phone or iPhone. The Unity Editor can compile the game, but it cannot register a device.
 
+Install URL: `https://github.com/mehery-soccom/PushApp-Unity.git#v0.1.0` (`pushapp.uge` **0.1.0**). Copy-paste snippets only: [PushApp-Unity-SDK-Code-Integration-Examples.md](PushApp-Unity-SDK-Code-Integration-Examples.md).
+
 ---
 
 ## Part 1. Setup
@@ -352,7 +354,8 @@ client.PollInApp(messages =>
         message.Align,
         message.CrossColor,
         message.CrossBgColor,
-        message.CrossBorderColor);
+        message.CrossBorderColor,
+        message.Draggable);
 });
 ```
 
@@ -366,15 +369,57 @@ Poll after login and after an event that should trigger a message (the sample po
 | `Html` | Markup the native web view draws |
 | `Align` | For example `bottom-right`, from the campaign style |
 | `MessageId` | Required for ack and track |
+| `Draggable` | Floater can be dragged when true |
 | `Title`, `Body`, `ButtonLabels`, `ButtonValues` | Plain text, if you draw the message in Unity UI instead of the web view |
 
-Ack when you show it (`POST /pushapp/api/v1/notification/in-app/ack`). Track a button with `TrackInApp(message, "cta", ctaId)`.
+Ack when you show it (`POST /pushapp/api/v1/notification/in-app/ack`).
 
-When the player taps a link inside the native web view, `InAppLink` receives the URL. Open `http` and `https` links with `Application.OpenURL` if you want the browser, then call `MeheryPushNative.HideInApp()`. When the player closes the view, `InAppClosed` fires. Hide is also safe to call yourself.
+#### In-app button CTA and background click
+
+Native WebView taps arrive on `MeheryPushNative.InAppLink` as either:
+
+- JSON `{ "event": "cta", "data": { "label": "<button name>", "value": "<url>" } }` for a CTA button
+- JSON `{ "event": "INAPP_OPEN", "data": { "value": "<url>" } }` when the campaign wires a background / image `notification_url`
+- or a plain `http(s)` URL from link navigation
+
+Match push CTA semantics: **`data.ctaId` = button name**, **`data.button_id` = URL/value**. Open the URL after tracking.
+
+```csharp
+void OnInAppLink(string payload)
+{
+    // Parse JSON from native (see sample OnNativeInAppLink), or handle a plain URL.
+    string eventType = /* "cta" | "INAPP_OPEN" | "OPEN" | "" */;
+    string buttonName = /* data.label */;
+    string value = /* data.value or the plain URL */;
+
+    bool isHttp = value.StartsWith("http://") || value.StartsWith("https://");
+    bool isOpen = eventType == "INAPP_OPEN" || eventType == "OPEN";
+
+    if (isOpen)
+    {
+        // Background / image engagement URL — event "open" (not cta).
+        client.TrackInApp(message, "open", value);
+    }
+    else
+    {
+        // Button tap — ctaId is the button name; button_id is the URL/value.
+        string ctaName = string.IsNullOrEmpty(buttonName) ? value : buttonName;
+        client.TrackInApp(message, "cta", ctaName, value);
+    }
+
+    if (isHttp)
+    {
+        Application.OpenURL(value);
+    }
+    MeheryPushNative.HideInApp();
+}
+```
+
+When the player closes the view, `InAppClosed` fires. Hide is also safe to call yourself.
 
 `ShowInApp` only draws on a device. In the Editor it logs and returns.
 
-Show one message at a time. The sample keeps a list, shows the first, and on close removes it and shows the next.
+Show one message at a time. The sample keeps a list, shows the first, and on close removes it and shows the next. Full parse + queue logic lives in the **Basic push** sample (`MeheryPushSample.cs`).
 
 ### 2.8 Notification taps
 
@@ -393,7 +438,7 @@ void OnNotificationOpen(string destination)
 
 Call `ClearPendingOpen` so a later launch does not open the same page again. If the destination contains `://`, the native side treats it as a URL. Otherwise it is an in-app route. The sample maps `play`, `shop`, `rewards`, `profile`, and `home` onto its tabs. Use the same route strings in the campaign’s click URL that you handle here.
 
-`TrackNotification(clickToken, eventName, ctaId, buttonId)` is the C# call for an open or a button when your own code has the click token. `eventName` is `"open"` or `"cta"`. The Android click activity already tracks the tray tap. Call `TrackNotification` from C# when the game itself is the thing that observed the click.
+`TrackNotification(clickToken, eventName, ctaId, buttonId)` is the C# call for an open or a button when your own code has the click token. `eventName` is `"open"` or `"cta"`. For push CTA buttons, **`ctaId` is the button title** and **`button_id` is the action id**. The Android click activity already tracks the tray tap. Call `TrackNotification` from C# when the game itself is the thing that observed the click.
 
 ### 2.9 What is stored on the device
 

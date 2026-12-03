@@ -309,7 +309,7 @@ public sealed class MeheryPushSample : MonoBehaviour
             return;
         }
         var current = _inbox[0];
-        MeheryPushNative.ShowInApp(current.Kind, current.Html, current.Align, current.CrossColor, current.CrossBgColor, current.CrossBorderColor);
+        MeheryPushNative.ShowInApp(current.Kind, current.Html, current.Align, current.CrossColor, current.CrossBgColor, current.CrossBorderColor, current.Draggable, current.WidthPct, current.HeightPct);
         Debug.Log("[MeheryPush] show in-app " + _inbox[0].Kind + " align=" + _inbox[0].Align + " html=" + _inbox[0].Html.Length);
     }
 
@@ -339,22 +339,82 @@ public sealed class MeheryPushSample : MonoBehaviour
         else if (string.Equals(page, "home", System.StringComparison.OrdinalIgnoreCase)) _tab = GameTab.Play;
     }
 
-    void OnNativeInAppLink(string url)
+    void OnNativeInAppLink(string payload)
     {
-        if (_inbox.Count > 0)
+        if (_inbox.Count == 0)
         {
-            var message = _inbox[0];
-            var link = url ?? "";
-            _client.TrackInApp(message, "opened", link, ok => Debug.Log("[MeheryPush] in-app opened=" + ok));
-            if (link.StartsWith("http://") || link.StartsWith("https://"))
+            return;
+        }
+
+        // Button CTA: data.ctaId = button name (label); URL is redirect + button_id.
+        // Background / notification_url tap (INAPP_OPEN): track event "open" (not cta).
+        var message = _inbox[0];
+        var eventType = "";
+        var label = "";
+        var value = payload ?? "";
+        var trimmed = value.Trim();
+        if (trimmed.StartsWith("{"))
+        {
+            var map = MeheryJson.AsMap(MeheryJson.Parse(trimmed));
+            if (map != null)
             {
-                Application.OpenURL(link);
+                eventType = (MeheryJson.FindString(map, "event") ?? "").Trim();
+                var data = map.ContainsKey("data") ? MeheryJson.AsMap(map["data"]) : null;
+                if (data != null)
+                {
+                    if (data.ContainsKey("label") && data["label"] != null)
+                    {
+                        label = data["label"].ToString().Trim();
+                    }
+                    if (data.ContainsKey("value") && data["value"] != null)
+                    {
+                        value = data["value"].ToString().Trim();
+                    }
+                    else if (data.ContainsKey("url") && data["url"] != null)
+                    {
+                        var nestedUrl = data["url"].ToString().Trim();
+                        if (nestedUrl.Length > 0)
+                        {
+                            value = nestedUrl;
+                        }
+                    }
+                }
             }
         }
-        if (_inbox.Count > 0)
+
+        var isHttp = value.StartsWith("http://") || value.StartsWith("https://");
+        var upper = (eventType ?? "").ToUpperInvariant();
+        var isOpenEvent = upper == "INAPP_OPEN" || upper == "OPEN";
+        // Never use the URL as ctaId — prefer payload label, else campaign CTA button name.
+        var ctaName = label;
+        if (ctaName.Length == 0 && message.ButtonLabels.Count > 0)
         {
-            CloseInApp();
+            ctaName = message.ButtonLabels[0];
         }
+        if (value.Length > 0 || ctaName.Length > 0)
+        {
+            if (isOpenEvent)
+            {
+                // Video / background engagement: still event "open", but ctaId = button name (not URL).
+                var openId = ctaName.Length > 0 ? ctaName : value;
+                _client.TrackInApp(message, "open", openId, ok => Debug.Log("[MeheryPush] in-app open=" + ok + " name=" + openId));
+            }
+            else
+            {
+                // Button or video tap with URL: ctaId = button name; button_id = URL.
+                if (ctaName.Length == 0)
+                {
+                    ctaName = "Open";
+                }
+                _client.TrackInApp(message, "cta", ctaName, value, ok => Debug.Log("[MeheryPush] in-app cta=" + ok + " name=" + ctaName));
+            }
+            if (isHttp)
+            {
+                Application.OpenURL(value);
+            }
+        }
+
+        CloseInApp();
     }
 
     void CloseInApp()
@@ -379,7 +439,9 @@ public sealed class MeheryPushSample : MonoBehaviour
         var message = _inbox[0];
         var label = index < message.ButtonLabels.Count ? message.ButtonLabels[index] : "";
         var buttonId = index < message.ButtonValues.Count ? message.ButtonValues[index] : "";
-        _client.TrackInApp(message, "cta", label, buttonId, ok => Debug.Log("[MeheryPush] in-app cta=" + ok));
+        // ctaId = button name; button_id = URL/value; redirect when http(s).
+        var ctaName = label.Length > 0 ? label : buttonId;
+        _client.TrackInApp(message, "cta", ctaName, buttonId, ok => Debug.Log("[MeheryPush] in-app cta=" + ok + " name=" + ctaName));
         if (buttonId.StartsWith("http://") || buttonId.StartsWith("https://"))
         {
             Application.OpenURL(buttonId);

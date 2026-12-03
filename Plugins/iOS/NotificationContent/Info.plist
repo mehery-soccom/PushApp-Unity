@@ -24,6 +24,9 @@
 			<array>
 				<string>CAROUSEL</string>
 				<string>CAROUSEL_CATEGORY</string>
+				<string>mehery.cta.1</string>
+				<string>mehery.cta.2</string>
+				<string>mehery.cta.3</string>
 			</array>
 			<key>UNNotificationExtensionDefaultContentHidden</key>
 			<true/>

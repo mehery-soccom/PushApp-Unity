@@ -6,7 +6,7 @@ using UnityEngine;
 namespace Mehery.Push
 {
     /// <summary>
-    /// What a Unity game calls. The method names follow the Flutter PushApp SDK:
+    /// What a Unity game calls. Main entry points:
     /// register the device, log the player in, then send events.
     /// </summary>
     public sealed class MeheryClient
@@ -81,7 +81,7 @@ namespace Mehery.Push
         }
 
         /// <summary>
-        /// Same as Flutter initPage: sends a page_open event.
+        /// Sends a page_open event for the given screen name.
         /// </summary>
         public void InitPage(string pageName)
         {

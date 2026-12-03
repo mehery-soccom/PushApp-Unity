@@ -3,7 +3,7 @@ using UnityEngine;
 namespace Mehery.Push
 {
     /// <summary>
-    /// Remembers this install the same way the Flutter SDK remembers it in SharedPreferences.
+    /// Remembers this install in PlayerPrefs across launches.
     /// The id is created once and reused so Mehery sees one device.
     /// </summary>
     public sealed class MeherySession

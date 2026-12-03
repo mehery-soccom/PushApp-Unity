@@ -7,7 +7,7 @@ using UnityEngine.Networking;
 namespace Mehery.Push
 {
     /// <summary>
-    /// HTTP calls copied from the Flutter SDK. The phone does not need Flutter for these.
+    /// PushApp HTTP calls used by the Unity SDK.
     /// </summary>
     public sealed class MeheryApi
     {
@@ -242,8 +242,10 @@ namespace Mehery.Push
             {
                 body["data"] = new Dictionary<string, object>();
             }
-            else if (eventName == "opened")
+            else if (eventName == "opened" || eventName == "open")
             {
+                // Engagement image tap uses event "open"; keep "opened" as alias.
+                body["event"] = "open";
                 if (!string.IsNullOrEmpty(ctaId))
                 {
                     body["data"] = new Dictionary<string, object> { { "ctaId", ctaId } };
@@ -251,11 +253,13 @@ namespace Mehery.Push
             }
             else if (eventName == "cta")
             {
-                body["data"] = new Dictionary<string, object>
+                // Like push CTA: data.ctaId = button name; data.button_id = URL/action value.
+                var ctaData = new Dictionary<string, object> { { "ctaId", ctaId ?? "" } };
+                if (!string.IsNullOrEmpty(buttonId))
                 {
-                    { "ctaId", ctaId ?? "" },
-                    { "button_id", buttonId ?? "" },
-                };
+                    ctaData["button_id"] = buttonId;
+                }
+                body["data"] = ctaData;
             }
             yield return Post("/pushapp/api/v1/notification/in-app/track", body, true, delegate (int code, string text)
             {

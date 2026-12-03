@@ -164,7 +164,33 @@ static void MeheryServiceAttachAll(UNMutableNotificationContent* content, NSArra
     }
 }
 
-static void MeheryServiceButtons(UNMutableNotificationContent* content, NSDictionary* info, NSUInteger imageCount) {
+// Stable category ids so background/killed pushes can match registered actions.
+static NSString* MeheryServiceCategoryId(NSUInteger actionCount, NSUInteger imageCount) {
+    if (imageCount > 1) {
+        return @"CAROUSEL";
+    }
+    if (actionCount <= 0) {
+        return @"";
+    }
+    NSUInteger n = actionCount > 3 ? 3 : actionCount;
+    return [NSString stringWithFormat:@"mehery.cta.%lu", (unsigned long)n];
+}
+
+static void MeheryServiceReplaceCategory(NSMutableSet<UNNotificationCategory*>* categories, UNNotificationCategory* category) {
+    NSMutableArray* remove = [NSMutableArray array];
+    for (UNNotificationCategory* existing in categories) {
+        if ([existing.identifier isEqualToString:category.identifier]) {
+            [remove addObject:existing];
+        }
+    }
+    for (UNNotificationCategory* old in remove) {
+        [categories removeObject:old];
+    }
+    [categories addObject:category];
+}
+
+// Registers CTA category, then waits so iOS can apply it before the banner is shown.
+static void MeheryServiceButtons(UNMutableNotificationContent* content, NSDictionary* info, NSUInteger imageCount, void (^done)(BOOL registered)) {
     NSMutableArray<UNNotificationAction*>* actions = [NSMutableArray array];
     for (int slot = 1; slot <= 3; slot++) {
         NSString* label = MeheryServiceText(info[[NSString stringWithFormat:@"title%d", slot]]);
@@ -177,24 +203,42 @@ static void MeheryServiceButtons(UNMutableNotificationContent* content, NSDictio
     }
     if (actions.count == 0) {
         NSLog(@"[MeheryPush] service buttons=0");
+        if (done) {
+            done(NO);
+        }
         return;
     }
-    NSString* categoryId = imageCount > 1 ? @"CAROUSEL" : [NSString stringWithFormat:@"mehery.push.%@", NSUUID.UUID.UUIDString];
+    if (imageCount > 1) {
+        // Keep carousel navigation actions when multiple images are present.
+        [actions insertObject:[UNNotificationAction actionWithIdentifier:@"mehery.prev" title:@"Previous" options:UNNotificationActionOptionNone] atIndex:0];
+        [actions addObject:[UNNotificationAction actionWithIdentifier:@"mehery.next" title:@"Next" options:UNNotificationActionOptionNone]];
+    }
+    NSUInteger ctaCount = 0;
+    for (UNNotificationAction* action in actions) {
+        if ([action.identifier hasPrefix:@"action"]) {
+            ctaCount += 1;
+        }
+    }
+    NSString* categoryId = MeheryServiceCategoryId(ctaCount, imageCount);
     UNNotificationCategory* category = [UNNotificationCategory categoryWithIdentifier:categoryId
                                                                               actions:actions
                                                                     intentIdentifiers:@[]
                                                                               options:UNNotificationCategoryOptionNone];
     content.categoryIdentifier = categoryId;
-    dispatch_semaphore_t gate = dispatch_semaphore_create(0);
     UNUserNotificationCenter* center = [UNUserNotificationCenter currentNotificationCenter];
     [center getNotificationCategoriesWithCompletionHandler:^(NSSet<UNNotificationCategory*>* existing) {
         NSMutableSet* categories = existing ? [existing mutableCopy] : [NSMutableSet set];
-        [categories addObject:category];
+        MeheryServiceReplaceCategory(categories, category);
         [center setNotificationCategories:categories];
-        dispatch_semaphore_signal(gate);
+        NSLog(@"[MeheryPush] service buttons=%lu category=%@", (unsigned long)actions.count, categoryId);
+        // setNotificationCategories has no completion; brief delay lets the system apply it.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            if (done) {
+                done(YES);
+            }
+        });
     }];
-    dispatch_semaphore_wait(gate, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)));
-    NSLog(@"[MeheryPush] service buttons=%lu", (unsigned long)actions.count);
 }
 
 - (void)didReceiveNotificationRequest:(UNNotificationRequest*)request withContentHandler:(void (^)(UNNotificationContent* _Nonnull))contentHandler {
@@ -214,11 +258,21 @@ static void MeheryServiceButtons(UNMutableNotificationContent* content, NSDictio
         }
         MeheryServiceAttachAll(_content, images);
     }
+    void (^finish)(void) = ^{
+        if (_handler == nil) {
+            return;
+        }
+        _handler(_content);
+        _handler = nil;
+    };
     if ([info isKindOfClass:[NSDictionary class]]) {
-        MeheryServiceButtons(_content, info, images.count);
+        MeheryServiceButtons(_content, info, images.count, ^(BOOL registered) {
+            (void)registered;
+            finish();
+        });
+    } else {
+        finish();
     }
-    contentHandler(_content);
-    _handler = nil;
 }
 
 - (void)serviceExtensionTimeWillExpire {

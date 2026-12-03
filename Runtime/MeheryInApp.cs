@@ -5,7 +5,7 @@ using System.Text.RegularExpressions;
 namespace Mehery.Push
 {
     /// <summary>
-    /// One in-app message from the Flutter poll endpoint.
+    /// One in-app message from the in-app poll endpoint.
     /// The template HTML is reduced to text and up to three buttons so Unity
     /// can draw banner, roadblock, bottom sheet, tooltip, inline, and pip.
     /// </summary>
@@ -20,9 +20,15 @@ namespace Mehery.Push
         public string JournlId = "";
         public string PlaceholderId = "";
         public string Align = "bottom-right";
+        /// <summary>Admin template width as percent of screen (1–100). 0 = unset.</summary>
+        public int WidthPct;
+        /// <summary>Admin template height as percent of screen (1–100). 0 = unset.</summary>
+        public int HeightPct;
         public string CrossColor = "";
         public string CrossBgColor = "";
         public string CrossBorderColor = "";
+        /// <summary>Floater `draggable` — when true the card can be dragged on screen.</summary>
+        public bool Draggable;
         public readonly List<string> ButtonLabels = new List<string>();
         public readonly List<string> ButtonValues = new List<string>();
 
@@ -92,34 +98,126 @@ namespace Mehery.Push
             var code = style == null ? "" : Text(style, "code");
             message.Kind = KindFrom(code);
             message.PlaceholderId = CompareOf(item);
-            message.Align = AlignFrom(style);
+            message.Align = AlignFrom(style, message.Kind);
+            // Tooltip is always screen-centered (card + arrow), independent of admin bottom defaults.
+            if (message.Kind == "tooltip")
+            {
+                message.Align = "center-center";
+            }
+            message.WidthPct = ClampPct(DimensionExact(style, "width"));
+            message.HeightPct = ClampPct(DimensionExact(style, "height"));
+            // templateStyle['draggable']. Floater defaults to draggable when unset.
+            message.Draggable = BoolFlag(style, "draggable", message.Kind == "floater");
             var html = style == null ? "" : Text(style, "html");
             message.Html = Unescape(html);
+            // Close button defaults: white X on semi-black circle.
             message.CrossColor = Text(style, "cross_color");
             if (message.CrossColor.Length == 0)
             {
                 message.CrossColor = Text(style, "close_button_icon_color");
+            }
+            if (message.CrossColor.Length == 0)
+            {
+                message.CrossColor = "#FFFFFF";
             }
             message.CrossBgColor = Text(style, "cross_bg_color");
             if (message.CrossBgColor.Length == 0)
             {
                 message.CrossBgColor = Text(style, "close_button_background_color");
             }
+            if (message.CrossBgColor.Length == 0)
+            {
+                message.CrossBgColor = "rgba(0,0,0,.55)";
+            }
             message.CrossBorderColor = Text(style, "cross_border_color");
+            // Tooltip always uses SDK chrome (padding + bottom arrow), even when admin HTML exists.
+            if (message.Kind == "tooltip")
+            {
+                var tip = TooltipHtml(style);
+                if (tip.Length > 0)
+                {
+                    message.Html = tip;
+                }
+                else if (message.Html.Length > 0)
+                {
+                    message.Html = WithTooltipChrome(message.Html, style);
+                }
+            }
+            else if (message.Html.Length == 0)
+            {
+                message.Html = BuildHtml(message.Kind, style, code);
+            }
+            // Always apply: image as CSS/layer background when present, else bg_color.
+            message.Html = WithCampaignBackground(message.Html, style, message.Kind);
+            if (message.Kind == "roadblock")
+            {
+                // Fullscreen bg (image or color) + centered inset video/media + close top-right.
+                message.Html = WithRoadblockLayout(message.Html);
+            }
+            var bgImage = BackgroundUrl(style);
             UnityEngine.Debug.Log("[MeheryPush] in-app code=" + code
                 + " kind=" + message.Kind
                 + " html=" + (message.Html == null ? 0 : message.Html.Length)
+                + " bgImage=" + (bgImage.Length > 0 ? bgImage : "no")
+                + " bgColor=" + (Text(style, "bg_color").Length > 0 ? Text(style, "bg_color") : "no")
                 + " keys=" + Keys(style));
             if (message.Html.Length == 0)
             {
                 return null;
             }
             FillFromHtml(message, message.Html);
+            FillButtonsFromStyle(message, style);
             if (message.Title.Length == 0)
             {
                 message.Title = KindTitle(message.Kind);
             }
             return message;
+        }
+
+        static string BuildHtml(string kind, Dictionary<string, object> style, string code)
+        {
+            if (kind == "tooltip" || kind == "floater")
+            {
+                return TooltipHtml(style);
+            }
+            if (kind == "banner")
+            {
+                return BannerHtml(style);
+            }
+            if (kind == "pip")
+            {
+                var pipImage = PipImageUrl(style);
+                if (pipImage.Length == 0)
+                {
+                    pipImage = BackgroundUrl(style);
+                }
+                if (pipImage.Length == 0)
+                {
+                    pipImage = ImageUrl(style, "");
+                }
+                return PipHtml(pipImage, HttpUrl(Text(style, "video_url")), Text(style, "richline_1"), Text(style, "line_2"));
+            }
+            if (kind == "roadblock")
+            {
+                var bgImage = BackgroundUrl(style);
+                var line1 = Text(style, "richline_1");
+                if (line1.Length == 0)
+                {
+                    line1 = Text(style, "line_1");
+                }
+                var line2 = Text(style, "line_2");
+                var line3 = Text(style, "line_3");
+                var width = Dimension(style, "width");
+                var height = Dimension(style, "height");
+                var imageCreative = (code ?? "").ToLowerInvariant().Contains("image") || (width >= 90 && height >= 90);
+                // Image-only roadblock: full-bleed photo. Otherwise text sheet with image/color background.
+                if (bgImage.Length > 0 && imageCreative && line1.Length == 0 && line2.Length == 0 && line3.Length == 0)
+                {
+                    return FullBleedHtml(bgImage, style);
+                }
+                return RoadblockHtml(style);
+            }
+            return LayoutHtml(kind, style);
         }
 
         static string BackgroundUrl(Dictionary<string, object> style)
@@ -212,6 +310,37 @@ namespace Mehery.Push
             return found;
         }
 
+        static int DimensionExact(Dictionary<string, object> style, string axis)
+        {
+            if (style == null || string.IsNullOrEmpty(axis))
+            {
+                return -1;
+            }
+            foreach (var pair in style)
+            {
+                var key = (pair.Key ?? "").ToLowerInvariant();
+                if (key != axis)
+                {
+                    continue;
+                }
+                return ParsePercent(pair.Value == null ? "" : pair.Value.ToString());
+            }
+            return -1;
+        }
+
+        static int ClampPct(int value)
+        {
+            if (value <= 0)
+            {
+                return 0;
+            }
+            if (value > 100)
+            {
+                return 100;
+            }
+            return value;
+        }
+
         static int ParsePercent(string value)
         {
             var text = (value ?? "").Trim().TrimEnd('%').Trim();
@@ -255,34 +384,223 @@ namespace Mehery.Push
             return string.Join(",", names.ToArray());
         }
 
-        static string CampaignBackground(Dictionary<string, object> style)
+        static string CampaignBackgroundColor(Dictionary<string, object> style, string fallback)
         {
             var color = ToCssColor(Text(style, "bg_color"), "");
+            return color.Length > 0 ? color : fallback;
+        }
+
+        static string CampaignBackground(Dictionary<string, object> style)
+        {
+            return CampaignBackground(style, "#1B1B1B");
+        }
+
+        static string CampaignBackground(Dictionary<string, object> style, string fallback)
+        {
+            var image = BackgroundUrl(style);
+            var color = CampaignBackgroundColor(style, fallback);
             var gradient = ToCssColor(Text(style, "bg_color_gradient"), "");
-            if (gradient.Length == 0)
+            var underlay = color;
+            if (gradient.Length > 0)
             {
-                return color.Length > 0 ? color : "#1B1B1B";
+                var direction = Text(style, "bg_color_gradient_dir").ToLowerInvariant();
+                var angle = "180deg";
+                if (direction.Contains("right") || direction.Contains("horizontal") || direction == "90" || direction == "90deg")
+                {
+                    angle = "90deg";
+                }
+                else if (direction.Contains("left"))
+                {
+                    angle = "270deg";
+                }
+                else if (direction.Contains("top") || direction.Contains("up"))
+                {
+                    angle = "0deg";
+                }
+                else if (direction.Contains("deg"))
+                {
+                    angle = direction.Replace(" ", "");
+                }
+                underlay = "linear-gradient(" + angle + "," + color + "," + gradient + ")";
             }
-            var direction = Text(style, "bg_color_gradient_dir").ToLowerInvariant();
-            var angle = "180deg";
-            if (direction.Contains("right") || direction.Contains("horizontal") || direction == "90" || direction == "90deg")
+            if (image.Length > 0)
             {
-                angle = "90deg";
+                var safe = image.Replace("\\", "/").Replace("\"", "").Replace("'", "").Replace("(", "%28").Replace(")", "%29");
+                return "url(\"" + safe + "\") center / cover no-repeat, " + underlay;
             }
-            else if (direction.Contains("left"))
+            return underlay;
+        }
+
+        static string WithCampaignBackground(string html, Dictionary<string, object> style, string kind)
+        {
+            if (string.IsNullOrEmpty(html) || style == null)
             {
-                angle = "270deg";
+                return html ?? "";
             }
-            else if (direction.Contains("top") || direction.Contains("up"))
+            var image = BackgroundUrl(style);
+            var hasColor = Text(style, "bg_color").Length > 0 || Text(style, "bg_color_gradient").Length > 0;
+            if (image.Length == 0 && !hasColor)
             {
-                angle = "0deg";
+                return html;
             }
-            else if (direction.Contains("deg"))
+            var fallback = kind == "tooltip" || kind == "floater" ? "#FFFFFF" : kind == "banner" ? "#111111" : "#1B1B1B";
+            var color = CampaignBackgroundColor(style, fallback);
+            var gradient = ToCssColor(Text(style, "bg_color_gradient"), "");
+            var safeImage = image.Length == 0
+                ? ""
+                : image.Replace("\\", "/").Replace("\"", "").Replace("'", "").Replace("(", "%28").Replace(")", "%29");
+            string selectors;
+            if (kind == "banner")
             {
-                angle = direction.Replace(" ", "");
+                // Keep html/body transparent; only the banner surface gets the campaign fill.
+                selectors = ".banner-wrapper,.banner-text";
             }
-            var start = color.Length > 0 ? color : "#1B1B1B";
-            return "linear-gradient(" + angle + "," + start + "," + gradient + ")";
+            else if (kind == "tooltip")
+            {
+                // Card only — keep page transparent so the bottom arrow stays visible.
+                selectors = ".mehery-tip,.tooltip-wrapper,.tip-card,.tip-wrapper,.pop-up-dimensions,.preview-wrapper";
+            }
+            else if (kind == "floater")
+            {
+                // Floater media fills the 140×220 rounded card; keep chrome transparent.
+                selectors = ".preview-wrapper,.pop-up-dimensions,.sheet,.floater-wrapper";
+            }
+            else if (kind == "inline")
+            {
+                // Strip only — never paint html/body (keeps phone chrome transparent).
+                selectors = ".preview-wrapper,.pop-up-dimensions,.banner-wrapper,.inline-wrapper,.sheet,.inline-card";
+            }
+            else if (kind == "pip")
+            {
+                selectors = "html,body";
+            }
+            else
+            {
+                // roadblock + bottomsheet + anything else: paint every common surface.
+                selectors = "html,body,.sheet,.pop-up-dimensions,.preview-wrapper,.roadblock-wrapper,.bottomsheet-wrapper,.bottom-sheet,.bottomsheet";
+            }
+            var css = new StringBuilder();
+            css.Append("<style id=\"mehery-campaign-bg\">");
+            if (kind == "inline" || kind == "banner" || kind == "floater" || kind == "tooltip")
+            {
+                css.Append("html,body{width:100% !important;height:100% !important;margin:0 !important;padding:0 !important;");
+                css.Append("background:transparent !important;background-color:transparent !important;background-image:none !important;}");
+            }
+            else
+            {
+                css.Append("html,body{width:100% !important;min-height:100% !important;height:100% !important;margin:0 !important;padding:0 !important;}");
+            }
+            if (kind == "floater")
+            {
+                // Fit media to the native 140×220 rounded rectangle.
+                css.Append("html,body{overflow:hidden !important;border-radius:16px !important;}");
+                css.Append("img,video,.hero-video{position:absolute !important;left:0 !important;top:0 !important;right:0 !important;bottom:0 !important;");
+                css.Append("width:100% !important;height:100% !important;max-width:none !important;max-height:none !important;");
+                css.Append("object-fit:cover !important;object-position:center center !important;margin:0 !important;padding:0 !important;");
+                css.Append("display:block !important;background:transparent !important;border-radius:16px !important;}");
+                css.Append("#mehery-campaign-bg-layer{display:none !important;}");
+            }
+            css.Append(selectors).Append("{");
+            // With a remote image, skip solid color until the image is ready (avoids 1s color flash).
+            if (safeImage.Length == 0)
+            {
+                css.Append("background-color:").Append(color).Append(" !important;");
+            }
+            else
+            {
+                css.Append("background-color:transparent !important;");
+            }
+            if (safeImage.Length > 0)
+            {
+                css.Append("background-image:url(\"").Append(safeImage).Append("\") !important;");
+                css.Append("background-size:cover !important;");
+                css.Append("background-position:center center !important;");
+                css.Append("background-repeat:no-repeat !important;");
+                css.Append("background-attachment:scroll !important;");
+            }
+            else if (gradient.Length > 0)
+            {
+                css.Append("background-image:").Append(CampaignBackground(style, fallback)).Append(" !important;");
+            }
+            else
+            {
+                css.Append("background-image:none !important;");
+            }
+            css.Append("}");
+            if (safeImage.Length > 0)
+            {
+                css.Append(".mehery-bg-ready ").Append(selectors).Append("{background-color:").Append(color).Append(" !important;}");
+            }
+            // Full-bleed layer for fullscreen kinds only (not banner / inline / floater).
+            if (safeImage.Length > 0 && kind != "banner" && kind != "inline" && kind != "floater")
+            {
+                css.Append("#mehery-campaign-bg-layer{position:fixed !important;left:0 !important;top:0 !important;right:0 !important;bottom:0 !important;");
+                css.Append("width:100% !important;height:100% !important;z-index:0 !important;pointer-events:none !important;");
+                css.Append("background-color:transparent !important;");
+                css.Append("background-image:url(\"").Append(safeImage).Append("\") !important;");
+                css.Append("background-size:cover !important;background-position:center center !important;background-repeat:no-repeat !important;}");
+                css.Append(".mehery-bg-ready #mehery-campaign-bg-layer{background-color:").Append(color).Append(" !important;}");
+                css.Append("body>*:not(#mehery-campaign-bg-layer){position:relative !important;z-index:1 !important;}");
+            }
+            css.Append("</style>");
+            var page = InjectHead(html, css.ToString());
+            if (safeImage.Length > 0 && kind != "banner" && kind != "inline" && kind != "floater")
+            {
+                var layer = "<div id=\"mehery-campaign-bg-layer\" aria-hidden=\"true\"></div>";
+                page = InjectAfterBody(page, layer);
+            }
+            UnityEngine.Debug.Log("[MeheryPush] campaign-bg kind=" + kind
+                + " image=" + (safeImage.Length > 0 ? "yes" : "no")
+                + " color=" + color);
+            return page;
+        }
+
+        static string InjectAfterBody(string html, string chunk)
+        {
+            if (string.IsNullOrEmpty(chunk))
+            {
+                return html ?? "";
+            }
+            var page = html ?? "";
+            var bodyAt = page.IndexOf("<body", System.StringComparison.OrdinalIgnoreCase);
+            if (bodyAt >= 0)
+            {
+                var end = page.IndexOf('>', bodyAt);
+                if (end >= 0)
+                {
+                    return page.Insert(end + 1, chunk);
+                }
+            }
+            return chunk + page;
+        }
+
+        static string InjectHead(string html, string headChunk)
+        {
+            if (string.IsNullOrEmpty(headChunk))
+            {
+                return html ?? "";
+            }
+            var page = html ?? "";
+            var headAt = page.IndexOf("<head", System.StringComparison.OrdinalIgnoreCase);
+            if (headAt >= 0)
+            {
+                var end = page.IndexOf('>', headAt);
+                if (end >= 0)
+                {
+                    return page.Insert(end + 1, headChunk);
+                }
+            }
+            var htmlAt = page.IndexOf("<html", System.StringComparison.OrdinalIgnoreCase);
+            if (htmlAt >= 0)
+            {
+                var end = page.IndexOf('>', htmlAt);
+                if (end >= 0)
+                {
+                    return page.Insert(end + 1, "<head>" + headChunk + "</head>");
+                }
+            }
+            return "<!DOCTYPE html><html><head><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+                + headChunk + "</head><body>" + page + "</body></html>";
         }
 
         static string RoadblockHtml(Dictionary<string, object> style)
@@ -404,7 +722,7 @@ namespace Mehery.Push
             var body = new StringBuilder();
             body.Append("<!DOCTYPE html><html><head><meta name=\"viewport\" content=\"width=device-width, initial-scale=1, maximum-scale=1\"><style>");
             body.Append("html,body{margin:0;padding:0;width:100%;height:100%;background:").Append(safeBackground).Append(";}");
-            body.Append("img.mehery-full-image{position:fixed;left:0;top:0;width:100%;height:100%;object-fit:cover;}");
+            body.Append("img.mehery-full-image{position:fixed;left:0;top:0;width:100%;height:100%;object-fit:contain;object-position:center center;}");
             body.Append(".actions{position:fixed;left:0;right:0;bottom:28px;z-index:3;display:flex;flex-direction:row;justify-content:center;align-items:center;flex-wrap:wrap;gap:12px;}");
             body.Append(".cta{display:inline-block;margin:0;-webkit-appearance:none;appearance:none;border:0;border-radius:8px;padding:12px 28px;font-size:").Append(buttonSize).Append("px;font-weight:700;text-decoration:none;background:").Append(ToCssColor(buttonBg, "#F15A24")).Append(";background-color:").Append(ToCssColor(buttonBg, "#F15A24")).Append(";color:").Append(ToCssColor(buttonFg, "#FFFFFF")).Append(";}");
             body.Append(".cta+.cta{font-size:").Append(button2Size).Append("px;}");
@@ -414,6 +732,192 @@ namespace Mehery.Push
             AppendRoadblockButtons(body, style);
             body.Append("</div></body></html>");
             return body.ToString();
+        }
+
+        /// <summary>
+        /// Roadblock layout for image and video creatives:
+        /// background image (or bg color when no image) stays full-screen;
+        /// foreground video is centered with top/left/right insets so it clears the close control;
+        /// close X stays fixed top-right.
+        /// </summary>
+        static string WithRoadblockLayout(string html)
+        {
+            if (string.IsNullOrEmpty(html))
+            {
+                return html ?? "";
+            }
+            if (html.IndexOf("mehery-roadblock-layout", System.StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return html;
+            }
+            var videoCount = CountHtmlVideos(html);
+            var hasVideo = videoCount > 0;
+            var isCarousel = videoCount > 1;
+            var css = new StringBuilder();
+            css.Append("<style id=\"mehery-roadblock-layout\">");
+            // All roadblock types: fullscreen bg stays edge-to-edge; content starts below the close chip.
+            // Keep template in normal flow (title → media → dots → CTA). Do not cover admin text.
+            css.Append("html,body{width:100% !important;height:100% !important;min-height:100% !important;margin:0 !important;");
+            css.Append("padding:0 !important;overflow:auto !important;box-sizing:border-box !important;}");
+            css.Append("#mehery-campaign-bg-layer{position:fixed !important;inset:0 !important;width:100% !important;height:100% !important;");
+            css.Append("z-index:0 !important;pointer-events:none !important;background-size:cover !important;");
+            css.Append("background-position:center center !important;background-repeat:no-repeat !important;}");
+            css.Append(".mehery-roadblock-x,.close.mehery-roadblock-x{display:block !important;position:fixed !important;");
+            css.Append("top:max(2px,calc(env(safe-area-inset-top) + 2px)) !important;right:12px !important;");
+            css.Append("left:auto !important;bottom:auto !important;z-index:2147483647 !important;");
+            css.Append("width:24px !important;height:24px !important;border-radius:12px !important;");
+            css.Append("box-sizing:border-box !important;margin:0 !important;padding:0 !important;}");
+            css.Append("img.mehery-full-image{top:0 !important;left:0 !important;width:100% !important;height:100% !important;");
+            css.Append("object-fit:contain !important;object-position:center center !important;padding:0 !important;}");
+            css.Append("img:not(.mehery-full-image){object-fit:contain !important;max-height:100% !important;width:100% !important;height:auto !important;}");
+            // Admin copy / CTA must stay visible above media layers.
+            css.Append(".sheet,.preview-wrapper,.pop-up-dimensions,.roadblock-wrapper,.l1,.l2,.l3,.title,.lines,");
+            css.Append("h1,h2,p,a,button.cta,a.cta,.cta,.actions{position:relative !important;z-index:3 !important;");
+            css.Append("visibility:visible !important;opacity:1 !important;}");
+            css.Append(".sheet,.preview-wrapper,.pop-up-dimensions,.roadblock-wrapper,.banner-wrapper,");
+            css.Append("body>:not(#mehery-campaign-bg-layer):not(.mehery-roadblock-x):not(#mehery-video-carousel):not(style):not(script){");
+            css.Append("padding-top:calc(env(safe-area-inset-top, 0px) + 36px) !important;box-sizing:border-box !important;}");
+            if (hasVideo)
+            {
+                // Edge-to-edge video: strip sheet side padding; keep copy/CTA inset.
+                css.Append(".sheet,.preview-wrapper,.pop-up-dimensions,.roadblock-wrapper{padding-left:0 !important;padding-right:0 !important;}");
+                css.Append(".l1,.l2,.l3,.title,.lines,.actions,a.cta,button.cta,.cta,h1,h2,p{padding-left:16px !important;padding-right:16px !important;}");
+                css.Append("video,.hero-video{position:relative !important;left:0 !important;right:0 !important;");
+                css.Append("top:auto !important;bottom:auto !important;width:100% !important;max-width:100% !important;");
+                css.Append("max-height:58vh !important;height:auto !important;margin:8px 0 !important;padding:0 !important;");
+                css.Append("object-fit:contain !important;object-position:center center !important;");
+                css.Append("display:block !important;box-sizing:border-box !important;z-index:2 !important;background:transparent !important;}");
+            }
+            if (isCarousel)
+            {
+                css.Append("video.hero-video~video,video.hero-video~ .hero-video,video~video.hero-video,");
+                css.Append("#mehery-video-carousel video:not(:first-of-type){display:none !important;}");
+                css.Append("#mehery-video-carousel{position:relative !important;width:100% !important;max-width:100% !important;");
+                css.Append("margin:0 !important;padding:0 !important;display:flex !important;flex-direction:column !important;");
+                css.Append("align-items:stretch !important;justify-content:flex-start !important;z-index:2 !important;");
+                css.Append("touch-action:pan-y !important;box-sizing:border-box !important;}");
+                css.Append("#mehery-carousel-dots{display:flex !important;visibility:visible !important;opacity:1 !important;");
+                css.Append("gap:8px !important;justify-content:center !important;align-items:center !important;");
+                css.Append("margin:10px auto 4px !important;z-index:5 !important;flex:0 0 auto !important;");
+                css.Append("min-height:12px !important;position:relative !important;}");
+                css.Append("#mehery-carousel-dots span{width:8px !important;height:8px !important;border-radius:50% !important;");
+                css.Append("display:inline-block !important;background:rgba(0,0,0,.28) !important;}");
+                css.Append("#mehery-carousel-dots span.active{background:#222 !important;}");
+                css.Append(".carousel-dots,.swiper-pagination,.slider-dots,.slick-dots,.dots{display:none !important;}");
+            }
+            css.Append("</style>");
+            var styleBlock = css.ToString();
+            var withStyle = html;
+            var headClose = withStyle.IndexOf("</head>", System.StringComparison.OrdinalIgnoreCase);
+            if (headClose >= 0)
+            {
+                withStyle = withStyle.Insert(headClose, styleBlock);
+            }
+            else
+            {
+                var bodyAt = withStyle.IndexOf("<body", System.StringComparison.OrdinalIgnoreCase);
+                if (bodyAt >= 0)
+                {
+                    var end = withStyle.IndexOf('>', bodyAt);
+                    if (end >= 0)
+                    {
+                        withStyle = withStyle.Insert(end + 1, styleBlock);
+                    }
+                    else
+                    {
+                        withStyle = styleBlock + withStyle;
+                    }
+                }
+                else
+                {
+                    withStyle = styleBlock + withStyle;
+                }
+            }
+            if (!isCarousel)
+            {
+                return withStyle;
+            }
+            // Carousel script after videos exist in the DOM.
+            var carouselScript = "<script id=\"mehery-roadblock-video-carousel\">" + RoadblockVideoCarouselScript() + "</script>";
+            var bodyClose = withStyle.LastIndexOf("</body>", System.StringComparison.OrdinalIgnoreCase);
+            if (bodyClose >= 0)
+            {
+                return withStyle.Insert(bodyClose, carouselScript);
+            }
+            return withStyle + carouselScript;
+        }
+
+        static int CountHtmlVideos(string html)
+        {
+            if (string.IsNullOrEmpty(html))
+            {
+                return 0;
+            }
+            var count = 0;
+            var index = 0;
+            while (true)
+            {
+                var at = html.IndexOf("<video", index, System.StringComparison.OrdinalIgnoreCase);
+                if (at < 0)
+                {
+                    break;
+                }
+                count++;
+                index = at + 6;
+            }
+            return count;
+        }
+
+        /// <summary>
+        /// Roadblock-only: multi-video carousel with dots under the player and auto-advance on end.
+        /// </summary>
+        static string RoadblockVideoCarouselScript()
+        {
+            // 4s auto-advance, swipe, and one owned dots row that tracks the active slide.
+            return "(function(){function boot(){try{"
+                + "if(window.__meheryVidCarouselV4)return;window.__meheryVidCarouselV4=1;"
+                + "var videos=Array.prototype.slice.call(document.querySelectorAll('video,.hero-video'));"
+                + "if(videos.length<2)return;"
+                + "var wrap=document.getElementById('mehery-video-carousel');"
+                + "if(!wrap){wrap=document.createElement('div');wrap.id='mehery-video-carousel';"
+                + "wrap.style.cssText='position:relative;width:100%;max-width:100%;margin:0;padding:0;display:flex;flex-direction:column;align-items:stretch;touch-action:pan-y;box-sizing:border-box;';"
+                + "var host=videos[0].parentNode;if(host){host.insertBefore(wrap,videos[0]);}else{document.body.appendChild(wrap);}"
+                + "for(var i=0;i<videos.length;i++){wrap.appendChild(videos[i]);}}"
+                + "var hideDots=document.querySelectorAll('.carousel-dots,.swiper-pagination,.slider-dots,.slick-dots,.dots');"
+                + "for(var h=0;h<hideDots.length;h++){if(hideDots[h].id!=='mehery-carousel-dots'){hideDots[h].style.setProperty('display','none','important');}}"
+                + "var dots=document.getElementById('mehery-carousel-dots');"
+                + "if(!dots){dots=document.createElement('div');dots.id='mehery-carousel-dots';wrap.appendChild(dots);}"
+                + "else if(dots.parentNode!==wrap){wrap.appendChild(dots);}"
+                + "dots.style.cssText='display:flex !important;gap:8px;justify-content:center;align-items:center;margin:10px auto 4px;z-index:5;min-height:12px;position:relative;visibility:visible;opacity:1;';"
+                + "var idx=0,busy=false,watchdog=null,startX=0;"
+                + "function clearWatch(){if(watchdog){clearTimeout(watchdog);watchdog=null;}}"
+                + "function goTo(n){if(busy)return;busy=true;clearWatch();idx=((n%videos.length)+videos.length)%videos.length;paint();setTimeout(function(){busy=false;},350);}"
+                + "function goNext(){goTo(idx+1);}function goPrev(){goTo(idx-1);}"
+                + "function armWatch(){clearWatch();watchdog=setTimeout(function(){goNext();},4000);}"
+                + "function syncDots(){dots.innerHTML='';for(var d=0;d<videos.length;d++){var s=document.createElement('span');"
+                + "s.className=(d===idx)?'active':'';"
+                + "s.style.cssText='width:8px;height:8px;border-radius:50%;display:inline-block;background:'+(d===idx?'#222':'rgba(0,0,0,.28)')+';';"
+                + "(function(di){s.onclick=function(ev){if(ev)ev.stopPropagation();goTo(di);};})(d);dots.appendChild(s);}}"
+                + "function paint(){"
+                + "for(var i=0;i<videos.length;i++){var on=(i===idx);var v=videos[i];"
+                + "v.style.setProperty('display',on?'block':'none','important');"
+                + "v.style.setProperty('position','relative','important');"
+                + "v.style.setProperty('width','100%','important');v.style.setProperty('max-width','100%','important');"
+                + "v.style.setProperty('margin','8px 0','important');v.style.setProperty('padding','0','important');"
+                + "v.style.setProperty('max-height','58vh','important');"
+                + "v.style.setProperty('height','auto','important');v.style.setProperty('object-fit','contain','important');"
+                + "v.removeAttribute('loop');v.loop=false;v.muted=true;v.playsInline=true;v.setAttribute('playsinline','');v.controls=false;"
+                + "if(on){try{v.currentTime=0;}catch(e){}var p=v.play();if(p&&p.catch)p.catch(function(){});}"
+                + "else{try{v.pause();}catch(e){}}}"
+                + "syncDots();armWatch();"
+                + "}"
+                + "wrap.addEventListener('touchstart',function(e){if(!e.changedTouches||!e.changedTouches.length)return;startX=e.changedTouches[0].clientX;},{passive:true});"
+                + "wrap.addEventListener('touchend',function(e){if(!e.changedTouches||!e.changedTouches.length)return;"
+                + "var dx=e.changedTouches[0].clientX-startX;if(Math.abs(dx)<40)return;if(dx<0)goNext();else goPrev();},{passive:true});"
+                + "paint();"
+                + "}catch(e){}}"
+                + "if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',boot);}else{boot();}"
+                + "})();";
         }
 
         static string WithRoadblockClose(string html, Dictionary<string, object> style)
@@ -438,7 +942,11 @@ namespace Mehery.Push
             var crossBorder = Text(style, "cross_border_color");
             var rule = new StringBuilder();
             rule.Append(".close,.close-btn,.btn-close,.banner-close,.cross,[data-close],[data-dismiss]{display:none !important;}");
-            rule.Append(".mehery-roadblock-x{display:block !important;position:fixed !important;top:16px !important;right:16px !important;left:auto !important;bottom:auto !important;z-index:5 !important;width:28px !important;height:28px !important;border-radius:14px !important;font-size:18px !important;line-height:26px !important;padding:0 !important;margin:0 !important;background:").Append(crossBg).Append(" !important;color:").Append(cross).Append(" !important;");
+            rule.Append(".mehery-roadblock-x{display:block !important;position:fixed !important;");
+            rule.Append("top:max(2px,calc(env(safe-area-inset-top) + 2px)) !important;right:12px !important;left:auto !important;bottom:auto !important;");
+            rule.Append("z-index:10000 !important;width:24px !important;height:24px !important;border-radius:12px !important;");
+            rule.Append("font-size:12px !important;line-height:22px !important;padding:0 !important;margin:0 !important;box-sizing:border-box !important;");
+            rule.Append("background:").Append(crossBg).Append(" !important;color:").Append(cross).Append(" !important;");
             if (crossBorder.Length > 0)
             {
                 rule.Append("border:1px solid ").Append(CssColor(crossBorder, "transparent")).Append(" !important;");
@@ -469,16 +977,19 @@ namespace Mehery.Push
             return value;
         }
 
-        static string AlignFrom(Dictionary<string, object> style)
+        static string AlignFrom(Dictionary<string, object> style, string kind = "")
         {
             var vertical = style == null ? "" : Text(style, "vertical_align");
             var horizontal = style == null ? "" : Text(style, "horizontal_align");
-            var verticalPart = "bottom";
+            // Tooltip defaults to screen center; other kinds keep bottom-right.
+            var verticalPart = kind == "tooltip" ? "center" : "bottom";
             if (vertical == "flex-start") verticalPart = "top";
             else if (vertical == "center") verticalPart = "center";
-            var horizontalPart = "right";
+            else if (vertical == "flex-end") verticalPart = "bottom";
+            var horizontalPart = kind == "tooltip" ? "center" : "right";
             if (horizontal == "flex-start") horizontalPart = "left";
             else if (horizontal == "center") horizontalPart = "center";
+            else if (horizontal == "flex-end") horizontalPart = "right";
             return verticalPart + "-" + horizontalPart;
         }
 
@@ -593,7 +1104,7 @@ namespace Mehery.Push
             var body = new StringBuilder();
             body.Append("<!DOCTYPE html><html><head><meta name=\"viewport\" content=\"width=device-width, initial-scale=1, maximum-scale=1\"><style>");
             body.Append("html,body{margin:0;padding:0;width:100%;height:100%;background:transparent;}");
-            body.Append(".banner-wrapper{box-sizing:border-box;width:100%;height:100%;display:flex;flex-direction:row;align-items:center;padding:8px 40px 8px 16px;background:").Append(CampaignBackground(style)).Append(";font-family:-apple-system,sans-serif;}");
+            body.Append(".banner-wrapper{box-sizing:border-box;width:100%;height:100%;display:flex;flex-direction:row;align-items:center;padding:8px 40px 8px 16px;background:").Append(CampaignBackground(style, "#111111")).Append(";font-family:-apple-system,sans-serif;}");
             body.Append(".banner-image{flex:0 0 auto;height:72px;width:auto;max-width:96px;object-fit:contain;margin-right:12px;}");
             body.Append(".banner-text{display:flex;flex-direction:column;justify-content:center;min-width:0;}");
             body.Append(".l1{font-size:").Append(titleSize).Append("px;font-weight:700;line-height:1.2;color:").Append(titleColor).Append(";}");
@@ -634,8 +1145,12 @@ namespace Mehery.Push
             }
             var line2 = Text(style, "line_2");
             var line3 = Text(style, "line_3");
-            var image = kind == "pip" ? PipImageUrl(style) : BackgroundUrl(style);
-            if (image.Length == 0)
+            var image = kind == "pip" ? PipImageUrl(style) : HttpUrl(Text(style, "image_url"));
+            if (image.Length == 0 && kind != "bottomsheet")
+            {
+                image = ImageUrl(style, Text(style, "html"));
+            }
+            if (image.Length == 0 && BackgroundUrl(style).Length == 0)
             {
                 image = ImageUrl(style, Text(style, "html"));
             }
@@ -650,17 +1165,15 @@ namespace Mehery.Push
             {
                 return PipHtml(image, video, title, line2);
             }
-            if (title.Length == 0 && message.Length == 0 && line2.Length == 0 && image.Length == 0 && button.Length == 0)
+            if (title.Length == 0 && message.Length == 0 && line2.Length == 0 && image.Length == 0 && button.Length == 0 && video.Length == 0 && BackgroundUrl(style).Length == 0)
             {
                 return "";
             }
-            var background = Text(style, "bg_color");
-            if (background.Length == 0)
-            {
-                background = kind == "banner" ? "#111111" : "#000000";
-            }
-            var titleColor = ReadableColor(background, Text(style, "line1_font_color"));
-            var bodyColor = ReadableColor(background, Text(style, "line2_font_color"));
+            var colorFallback = kind == "banner" ? "#111111" : "#000000";
+            var colorOnly = CampaignBackgroundColor(style, colorFallback);
+            var background = CampaignBackground(style, colorFallback);
+            var titleColor = ReadableColor(colorOnly, Text(style, "line1_font_color"));
+            var bodyColor = ReadableColor(colorOnly, Text(style, "line2_font_color"));
             var buttonBg = Text(style, "btn_bg_color");
             if (buttonBg.Length == 0)
             {
@@ -670,6 +1183,16 @@ namespace Mehery.Push
             if (buttonFg.Length == 0)
             {
                 buttonFg = "#FFFFFF";
+            }
+            var cross = CssColor(Text(style, "cross_color"), "#FFFFFF");
+            if (cross == "#FFFFFF" && Text(style, "close_button_icon_color").Length > 0)
+            {
+                cross = CssColor(Text(style, "close_button_icon_color"), "#FFFFFF");
+            }
+            var crossBg = CssColor(Text(style, "cross_bg_color"), "rgba(0,0,0,.55)");
+            if (Text(style, "cross_bg_color").Length == 0 && Text(style, "close_button_background_color").Length > 0)
+            {
+                crossBg = CssColor(Text(style, "close_button_background_color"), "rgba(0,0,0,.55)");
             }
             var sheet = kind == "bottomsheet";
             var body = new StringBuilder();
@@ -686,9 +1209,10 @@ namespace Mehery.Push
             body.Append(".body{flex:1 1 auto;overflow:auto;padding:0 16px 8px;font-size:13px;line-height:1.45;color:").Append(bodyColor).Append(";-webkit-overflow-scrolling:touch;}");
             body.Append(".body *{position:static !important;max-width:100%;}");
             body.Append(".body img,.hero{width:100% !important;height:auto !important;max-height:none !important;object-fit:contain !important;display:block;}");
+            body.Append(".body video,.hero-video{width:100% !important;height:auto !important;max-height:70% !important;display:block;background:#000;}");
             body.Append(".lines{flex:0 0 auto;text-align:center;padding:4px 16px 0;font-size:14px;}");
             body.Append(".cta{flex:0 0 auto;display:block;margin:12px 16px 16px;border:0;border-radius:8px;padding:12px;font-size:15px;font-weight:700;text-align:center;text-decoration:none;background:").Append(buttonBg).Append(";color:").Append(buttonFg).Append(";}");
-            body.Append(".x{flex:0 0 auto;width:28px;height:28px;border-radius:14px;border:0;background:rgba(255,255,255,.16);color:#fff;font-size:18px;line-height:28px;}");
+            body.Append(".x{flex:0 0 auto;width:28px;height:28px;border-radius:14px;border:0;background:").Append(crossBg).Append(";color:").Append(cross).Append(";font-size:18px;line-height:28px;}");
             body.Append("</style></head><body><div class=\"sheet\">");
             body.Append("<div class=\"head\">");
             if (title.Length > 0)
@@ -703,7 +1227,12 @@ namespace Mehery.Push
             body.Append("<div class=\"body\">");
             var messageHtml = message.IndexOf('<') >= 0 ? Fragment(message) : Encode(message);
             var messageHasImage = messageHtml.IndexOf("<img", System.StringComparison.OrdinalIgnoreCase) >= 0;
-            if (image.Length > 0 && kind != "banner" && !messageHasImage)
+            var messageHasVideo = messageHtml.IndexOf("<video", System.StringComparison.OrdinalIgnoreCase) >= 0;
+            if (video.Length > 0 && !messageHasVideo)
+            {
+                body.Append("<video class=\"hero-video\" src=\"").Append(video.Replace("\"", "")).Append("\" autoplay muted playsinline loop controls></video>");
+            }
+            else if (image.Length > 0 && kind != "banner" && !messageHasImage)
             {
                 body.Append("<img class=\"hero\" src=\"").Append(image.Replace("\"", "")).Append("\">");
             }
@@ -744,8 +1273,8 @@ namespace Mehery.Push
         {
             var body = new StringBuilder();
             body.Append("<!DOCTYPE html><html><head><meta name=\"viewport\" content=\"width=device-width, initial-scale=1, maximum-scale=1\"><style>");
-            body.Append("html,body{margin:0;padding:0;width:100%;height:100%;background:#111;overflow:hidden;}");
-            body.Append("img,video{position:absolute;left:0;top:0;width:100%;height:100%;object-fit:contain;}");
+            body.Append("html,body{margin:0;padding:0;width:100%;height:100%;background:transparent;overflow:hidden;}");
+            body.Append("img,video{position:absolute;left:0;top:0;width:100%;height:100%;object-fit:cover;object-position:center center;}");
             body.Append("</style></head><body>");
             if (video.Length > 0)
             {
@@ -1010,40 +1539,62 @@ namespace Mehery.Push
             {
                 return "";
             }
-            var background = Text(style, "bg_color");
-            if (background.Length == 0)
-            {
-                background = "#FFFFFF";
-            }
-            var titleColor = ReadableColor(background, Text(style, "line1_font_color"));
-            var bodyColor = ReadableColor(background, Text(style, "line2_font_color"));
+            var colorOnly = CampaignBackgroundColor(style, "#FFFFFF");
+            var background = CampaignBackground(style, "#FFFFFF");
+            var titleColor = ReadableColor(colorOnly, Text(style, "line1_font_color"));
+            var bodyColor = ReadableColor(colorOnly, Text(style, "line2_font_color"));
             var titleSize = FontPx(style, "line1_font_size", 15);
             var bodySize = FontPx(style, "line2_font_size", 13);
+            var cross = CssColor(FirstText(style, "cross_color", "close_button_icon_color"), "#FFFFFF");
+            var crossBg = CssColor(FirstText(style, "cross_bg_color", "close_button_background_color"), "rgba(0,0,0,.55)");
             var title = rich.Length > 0 ? rich : Encode(line1);
             if (icon.Length > 0)
             {
                 title = Encode(icon) + (title.Length > 0 ? " " + title : "");
             }
-            var body = new StringBuilder();
-            body.Append("<style>.mehery-tip,.mehery-tip *{color:").Append(titleColor).Append(" !important;}</style>");
-            body.Append("<div class=\"mehery-tip\" style=\"position:relative;background:").Append(background);
-            body.Append(";color:").Append(titleColor);
-            body.Append(";border-radius:12px;padding:12px 14px;font-family:sans-serif;box-sizing:border-box\">");
+            var inner = new StringBuilder();
             if (title.Length > 0)
             {
-                body.Append("<div style=\"font-size:").Append(titleSize).Append("px;font-weight:700;line-height:1.3\">");
-                body.Append(title).Append("</div>");
+                inner.Append("<div style=\"font-size:").Append(titleSize).Append("px;font-weight:700;line-height:1.3\">");
+                inner.Append(title).Append("</div>");
             }
             if (line2.Length > 0)
             {
-                body.Append("<div style=\"color:").Append(bodyColor).Append(" !important;font-size:");
-                body.Append(bodySize).Append("px;font-weight:400;line-height:1.35;margin-top:4px\">");
-                body.Append(Encode(line2)).Append("</div>");
+                inner.Append("<div style=\"color:").Append(bodyColor).Append(" !important;font-size:");
+                inner.Append(bodySize).Append("px;font-weight:400;line-height:1.35;margin-top:4px\">");
+                inner.Append(Encode(line2)).Append("</div>");
             }
-            body.Append("<button class=\"close\" type=\"button\" style=\"position:absolute;top:6px;right:6px;width:22px;height:22px;border:0;border-radius:11px;background:rgba(0,0,0,.25);color:#fff;font-size:14px;line-height:22px;\">×</button>");
-            body.Append("</div>");
-            body.Append("<div style=\"width:0;height:0;margin:0 auto;border-left:10px solid transparent;border-right:10px solid transparent;border-top:12px solid ");
-            body.Append(background).Append("\"></div>");
+            inner.Append("<button class=\"close\" type=\"button\" style=\"position:absolute;top:8px;right:8px;width:22px;height:22px;border:0;border-radius:11px;background:");
+            inner.Append(crossBg).Append(";color:").Append(cross).Append(";font-size:14px;line-height:22px;\">×</button>");
+            return WrapTooltipChrome(inner.ToString(), background, colorOnly, titleColor);
+        }
+
+        // Wraps admin HTML so tooltip always has left padding and a bottom arrow.
+        static string WithTooltipChrome(string html, Dictionary<string, object> style)
+        {
+            var colorOnly = CampaignBackgroundColor(style, "#FFFFFF");
+            var background = CampaignBackground(style, "#FFFFFF");
+            var titleColor = ReadableColor(colorOnly, Text(style, "line1_font_color"));
+            return WrapTooltipChrome(html ?? "", background, colorOnly, titleColor);
+        }
+
+        static string WrapTooltipChrome(string innerHtml, string background, string arrowColor, string titleColor)
+        {
+            var body = new StringBuilder();
+            body.Append("<style>");
+            body.Append("html,body{margin:0 !important;padding:0 !important;background:transparent !important;}");
+            body.Append(".mehery-tip-wrap{display:flex;flex-direction:column;align-items:center;justify-content:center;");
+            body.Append("width:100%;height:100%;box-sizing:border-box;padding:8px;}");
+            body.Append(".mehery-tip{position:relative;width:100%;box-sizing:border-box;border-radius:12px;");
+            body.Append("padding:16px 20px 16px 24px !important;font-family:-apple-system,sans-serif;");
+            body.Append("background:").Append(background).Append(";background-size:cover;background-position:center;");
+            body.Append("color:").Append(titleColor).Append(";}");
+            body.Append(".mehery-tip,.mehery-tip *{box-sizing:border-box;}");
+            body.Append(".mehery-tip-arrow{width:0;height:0;margin:0 auto;border-left:10px solid transparent;");
+            body.Append("border-right:10px solid transparent;border-top:12px solid ").Append(arrowColor).Append(";}");
+            body.Append("</style>");
+            body.Append("<div class=\"mehery-tip-wrap\"><div class=\"mehery-tip\">").Append(innerHtml);
+            body.Append("</div><div class=\"mehery-tip-arrow\"></div></div>");
             return body.ToString();
         }
 
@@ -1135,6 +1686,33 @@ namespace Mehery.Push
             return "Roadblock";
         }
 
+        static void FillButtonsFromStyle(MeheryInAppMessage message, Dictionary<string, object> style)
+        {
+            if (message == null || message.ButtonLabels.Count > 0 || style == null)
+            {
+                return;
+            }
+            for (var i = 1; i <= 2 && message.ButtonLabels.Count < 3; i++)
+            {
+                var label = Text(style, "button" + i + "_text");
+                if (label.Length == 0 && i == 1)
+                {
+                    label = Text(style, "btn_text");
+                }
+                if (label.Length == 0)
+                {
+                    continue;
+                }
+                var url = HttpUrl(Text(style, "button" + i + "_url"));
+                if (url.Length == 0 && i == 1)
+                {
+                    url = HttpUrl(Text(style, "btn_url"));
+                }
+                message.ButtonLabels.Add(label);
+                message.ButtonValues.Add(url);
+            }
+        }
+
         static void FillFromHtml(MeheryInAppMessage message, string html)
         {
             if (string.IsNullOrEmpty(html))
@@ -1152,6 +1730,21 @@ namespace Mehery.Push
                 }
                 message.ButtonLabels.Add(label);
                 message.ButtonValues.Add(value);
+            }
+            // CTA may be a <button class="cta"> without href — still capture the visible name.
+            if (message.ButtonLabels.Count == 0)
+            {
+                var buttons = Regex.Matches(html, "<button[^>]*>(.*?)</button>", RegexOptions.IgnoreCase | RegexOptions.Singleline);
+                for (var i = 0; i < buttons.Count && message.ButtonLabels.Count < 3; i++)
+                {
+                    var label = Strip(buttons[i].Groups[1].Value);
+                    if (label.Length == 0 || label == "×" || label == "x" || label == "X")
+                    {
+                        continue;
+                    }
+                    message.ButtonLabels.Add(label);
+                    message.ButtonValues.Add("");
+                }
             }
             var heading = Regex.Match(html, "<h[1-3][^>]*>(.*?)</h[1-3]>", RegexOptions.IgnoreCase | RegexOptions.Singleline);
             if (heading.Success)
@@ -1216,6 +1809,37 @@ namespace Mehery.Push
                 return value.ToString().Trim();
             }
             return "";
+        }
+
+        static bool BoolFlag(Dictionary<string, object> map, string key, bool defaultValue)
+        {
+            if (map == null)
+            {
+                return defaultValue;
+            }
+            object value;
+            if (!map.TryGetValue(key, out value) || value == null)
+            {
+                return defaultValue;
+            }
+            if (value is bool)
+            {
+                return (bool)value;
+            }
+            var text = value.ToString().Trim().ToLowerInvariant();
+            if (text.Length == 0)
+            {
+                return defaultValue;
+            }
+            if (text == "true" || text == "1" || text == "yes")
+            {
+                return true;
+            }
+            if (text == "false" || text == "0" || text == "no")
+            {
+                return false;
+            }
+            return defaultValue;
         }
     }
 }

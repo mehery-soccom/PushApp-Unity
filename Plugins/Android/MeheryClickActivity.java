@@ -14,7 +14,7 @@ import java.nio.charset.StandardCharsets;
 
 /**
  * Notification bar tap and CTA buttons land here.
- * The track call matches the Flutter push track body: t, event, and ctaId.
+ * The track call uses the push track body: t, event, and ctaId.
  */
 public final class MeheryClickActivity extends Activity {
     static final String EXTRA_CLICK_TOKEN = "click_token";

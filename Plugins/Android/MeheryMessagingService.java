@@ -24,8 +24,8 @@ import java.util.regex.Pattern;
 import org.json.JSONArray;
 
 /**
- * Mehery puts the visible text in the data payload, the same way the Flutter
- * apps do. Android only draws a tray banner for a notification payload, so
+ * Mehery puts the visible text in the data payload.
+ * Android only draws a tray banner for a notification payload, so
  * this service posts one from data title and body.
  */
 public final class MeheryMessagingService extends FirebaseMessagingService {

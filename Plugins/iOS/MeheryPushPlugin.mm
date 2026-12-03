@@ -273,15 +273,49 @@ static BOOL MeheryHasAlert(NSDictionary* userInfo) {
         return YES;
     }
     if ([alert isKindOfClass:[NSDictionary class]]) {
-        return MeheryFirst(alert, @[@"title", @"body", @"subtitle"]) != nil;
+        // Any non-empty alert dictionary means APNs already presented (or will present) a banner.
+        return ((NSDictionary*)alert).count > 0;
     }
+    // mutable-content / badge / sound with custom title fields still count as a visible push.
+    if (aps[@"mutable-content"] != nil || aps[@"mutable_content"] != nil) {
+        return MeheryFirst(userInfo, @[@"title", @"message1", @"body", @"message", @"message2"]) != nil;
+    }
+    return NO;
+}
+
+static NSString* MeheryMessageId(NSDictionary* info) {
+    return MeheryFirst(info, @[
+        @"gcm.message_id", @"google.message_id", @"messageId", @"message_id",
+        @"notification_id", @"notificationId", @"fcm_message_id", @"collapse_key"
+    ]);
+}
+
+static BOOL MeheryAlreadyHandledPush(NSDictionary* info) {
+    NSString* mid = MeheryMessageId(info);
+    if (mid.length == 0) {
+        return NO;
+    }
+    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+    NSArray* seen = [defaults arrayForKey:@"mehery_seen_push_ids"];
+    if (![seen isKindOfClass:[NSArray class]]) {
+        seen = @[];
+    }
+    if ([seen containsObject:mid]) {
+        return YES;
+    }
+    NSMutableArray* next = [seen mutableCopy];
+    [next addObject:mid];
+    while (next.count > 40) {
+        [next removeObjectAtIndex:0];
+    }
+    [defaults setObject:next forKey:@"mehery_seen_push_ids"];
     return NO;
 }
 
 static BOOL MeheryDuplicate(NSString* title, NSString* body) {
     NSString* key = [NSString stringWithFormat:@"%@\n%@", title ?: @"", body ?: @""];
     NSTimeInterval now = [NSDate date].timeIntervalSince1970;
-    if ([key isEqualToString:s_lastPushKey] && now - s_lastPushAt < 3.0) {
+    if ([key isEqualToString:s_lastPushKey] && now - s_lastPushAt < 8.0) {
         return YES;
     }
     s_lastPushKey = key;
@@ -477,11 +511,17 @@ static void MeheryShow(NSDictionary* userInfo, NSString* title, NSString* body, 
                                                                           options:UNNotificationActionOptionForeground];
         [actions addObject:action];
     }
-    NSString* identifier = images.count > 1 ? @"mehery.carousel" : [NSString stringWithFormat:@"mehery.%@", NSUUID.UUID.UUIDString];
+    NSString* messageId = MeheryMessageId(userInfo);
+    NSString* identifier = images.count > 1
+        ? @"mehery.carousel"
+        : (messageId.length > 0 ? [NSString stringWithFormat:@"mehery.%@", messageId] : [NSString stringWithFormat:@"mehery.%@", NSUUID.UUID.UUIDString]);
     if (images.count > 1) {
         content.categoryIdentifier = @"CAROUSEL";
+        [actions insertObject:[UNNotificationAction actionWithIdentifier:@"mehery.prev" title:@"Previous" options:UNNotificationActionOptionNone] atIndex:0];
+        [actions addObject:[UNNotificationAction actionWithIdentifier:@"mehery.next" title:@"Next" options:UNNotificationActionOptionNone]];
     }
     void (^post)(void) = ^{
+        // Same id replaces any prior local copy instead of stacking duplicates.
         UNTimeIntervalNotificationTrigger* trigger = [UNTimeIntervalNotificationTrigger triggerWithTimeInterval:0.1 repeats:NO];
         UNNotificationRequest* request = [UNNotificationRequest requestWithIdentifier:identifier content:content trigger:trigger];
         [[UNUserNotificationCenter currentNotificationCenter] addNotificationRequest:request withCompletionHandler:^(NSError* error) {
@@ -491,7 +531,14 @@ static void MeheryShow(NSDictionary* userInfo, NSString* title, NSString* body, 
         }];
     };
     if (actions.count > 0) {
-        NSString* categoryId = images.count > 1 ? @"CAROUSEL" : [NSString stringWithFormat:@"mehery.push.%@", NSUUID.UUID.UUIDString];
+        NSUInteger ctaCount = 0;
+        for (UNNotificationAction* action in actions) {
+            if ([action.identifier hasPrefix:@"action"]) {
+                ctaCount += 1;
+            }
+        }
+        // Stable ids (not UUID) so Notification Center can resolve actions when backgrounded/killed.
+        NSString* categoryId = images.count > 1 ? @"CAROUSEL" : [NSString stringWithFormat:@"mehery.cta.%lu", (unsigned long)ctaCount];
         UNNotificationCategory* category = [UNNotificationCategory categoryWithIdentifier:categoryId
                                                                                   actions:actions
                                                                         intentIdentifiers:@[]
@@ -500,14 +547,23 @@ static void MeheryShow(NSDictionary* userInfo, NSString* title, NSString* body, 
         UNUserNotificationCenter* center = [UNUserNotificationCenter currentNotificationCenter];
         [center getNotificationCategoriesWithCompletionHandler:^(NSSet<UNNotificationCategory*>* existing) {
             NSMutableSet* categories = existing ? [existing mutableCopy] : [NSMutableSet set];
+            NSMutableArray* remove = [NSMutableArray array];
+            for (UNNotificationCategory* old in categories) {
+                if ([old.identifier isEqualToString:categoryId]) {
+                    [remove addObject:old];
+                }
+            }
+            for (UNNotificationCategory* old in remove) {
+                [categories removeObject:old];
+            }
             [categories addObject:category];
             [center setNotificationCategories:categories];
-            post();
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), post);
         }];
     } else {
         post();
     }
-    NSLog(@"[MeheryPush] showing push title=%@ buttons=%lu image=%@", title, (unsigned long)actions.count, content.attachments.count > 0 ? @"yes" : @"no");
+    NSLog(@"[MeheryPush] showing push title=%@ buttons=%lu image=%@ category=%@", title, (unsigned long)actions.count, content.attachments.count > 0 ? @"yes" : @"no", content.categoryIdentifier ?: @"");
         });
     });
 }
@@ -520,6 +576,10 @@ static void MeheryHandleRemote(NSDictionary* userInfo) {
         return;
     }
     NSLog(@"[MeheryPush] remote keys=%@", [[userInfo allKeys] componentsJoinedByString:@","]);
+    if (MeheryAlreadyHandledPush(userInfo)) {
+        NSLog(@"[MeheryPush] skipped already-handled messageId=%@", MeheryMessageId(userInfo));
+        return;
+    }
     NSArray<NSString*>* images = MeheryImages(userInfo);
     BOOL hasButton = MeheryText(userInfo[@"title1"]) != nil || MeheryText(userInfo[@"title2"]) != nil || MeheryText(userInfo[@"title3"]) != nil;
     NSLog(@"[MeheryPush] image count=%lu buttons=%@", (unsigned long)images.count, hasButton ? @"yes" : @"no");
@@ -548,7 +608,17 @@ static void MeheryDidReceive(id self, SEL cmd, UIApplication* application, NSDic
     if ([FIRApp defaultApp] != nil && [userInfo isKindOfClass:[NSDictionary class]]) {
         [[FIRMessaging messaging] appDidReceiveMessage:userInfo];
     }
-    MeheryHandleRemote(userInfo);
+    // Never post a local notification from didReceiveRemoteNotification.
+    // APNs + NotificationService already displayed it while backgrounded/killed; willPresent
+    // owns any foreground presentation. Showing again here is the duplicate the user sees.
+    UIApplicationState state = application != nil ? application.applicationState : UIApplicationStateBackground;
+    NSLog(@"[MeheryPush] didReceiveRemoteNotification state=%ld hasAlert=%d keys=%@",
+          (long)state,
+          (int)([userInfo isKindOfClass:[NSDictionary class]] && MeheryHasAlert(userInfo)),
+          [userInfo isKindOfClass:[NSDictionary class]] ? [[userInfo allKeys] componentsJoinedByString:@","] : @"");
+    if ([userInfo isKindOfClass:[NSDictionary class]]) {
+        (void)MeheryAlreadyHandledPush(userInfo);
+    }
     if (s_originalDidReceive != NULL) {
         s_originalDidReceive(self, cmd, application, userInfo, completion);
         return;
@@ -578,22 +648,19 @@ static void MeheryDidReceive(id self, SEL cmd, UIApplication* application, NSDic
         return;
     }
     if ([info isKindOfClass:[NSDictionary class]]) {
-        NSLog(@"[MeheryPush] will present keys=%@", [[info allKeys] componentsJoinedByString:@","]);
+        NSLog(@"[MeheryPush] will present keys=%@ attachments=%lu category=%@",
+              [[info allKeys] componentsJoinedByString:@","],
+              (unsigned long)notification.request.content.attachments.count,
+              notification.request.content.categoryIdentifier ?: @"");
         if ([FIRApp defaultApp] != nil) {
             [[FIRMessaging messaging] appDidReceiveMessage:info];
         }
-        BOOL rich = MeheryImages(info).count > 0 || MeheryText(info[@"title1"]) != nil || MeheryText(info[@"title2"]) != nil || MeheryText(info[@"title3"]) != nil;
-        MeheryHandleRemote(info);
-        if (rich) {
-            completionHandler(UNNotificationPresentationOptionNone);
-            return;
-        }
+        (void)MeheryAlreadyHandledPush(info);
+        // Always present the system/NSE notification once. Do not build a second local copy.
+        completionHandler(shown);
+        return;
     }
-    if (@available(iOS 14.0, *)) {
-        completionHandler(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionSound | UNNotificationPresentationOptionList);
-    } else {
-        completionHandler(UNNotificationPresentationOptionAlert | UNNotificationPresentationOptionSound);
-    }
+    completionHandler(shown);
 }
 
 - (void)userNotificationCenter:(UNUserNotificationCenter*)center
@@ -644,6 +711,42 @@ static void MeheryInstallDelegate(void) {
     [UNUserNotificationCenter currentNotificationCenter].delegate = s_delegate;
 }
 
+// Pre-register stable categories so Notification Center can show actions after relaunch.
+static void MeheryRegisterDefaultCategories(void) {
+    UNUserNotificationCenter* center = [UNUserNotificationCenter currentNotificationCenter];
+    [center getNotificationCategoriesWithCompletionHandler:^(NSSet<UNNotificationCategory*>* existing) {
+        NSMutableSet* categories = existing ? [existing mutableCopy] : [NSMutableSet set];
+        void (^upsert)(UNNotificationCategory*) = ^(UNNotificationCategory* category) {
+            NSMutableArray* remove = [NSMutableArray array];
+            for (UNNotificationCategory* old in categories) {
+                if ([old.identifier isEqualToString:category.identifier]) {
+                    [remove addObject:old];
+                }
+            }
+            for (UNNotificationCategory* old in remove) {
+                [categories removeObject:old];
+            }
+            [categories addObject:category];
+        };
+        UNNotificationAction* prev = [UNNotificationAction actionWithIdentifier:@"mehery.prev" title:@"Previous" options:UNNotificationActionOptionNone];
+        UNNotificationAction* next = [UNNotificationAction actionWithIdentifier:@"mehery.next" title:@"Next" options:UNNotificationActionOptionNone];
+        upsert([UNNotificationCategory categoryWithIdentifier:@"CAROUSEL" actions:@[prev, next] intentIdentifiers:@[] options:UNNotificationCategoryOptionNone]);
+        for (NSUInteger n = 1; n <= 3; n++) {
+            NSMutableArray* actions = [NSMutableArray array];
+            for (NSUInteger slot = 1; slot <= n; slot++) {
+                NSString* title = [NSString stringWithFormat:@"Action %lu", (unsigned long)slot];
+                [actions addObject:[UNNotificationAction actionWithIdentifier:[NSString stringWithFormat:@"action%lu", (unsigned long)slot]
+                                                                        title:title
+                                                                      options:UNNotificationActionOptionForeground]];
+            }
+            NSString* categoryId = [NSString stringWithFormat:@"mehery.cta.%lu", (unsigned long)n];
+            upsert([UNNotificationCategory categoryWithIdentifier:categoryId actions:actions intentIdentifiers:@[] options:UNNotificationCategoryOptionNone]);
+        }
+        [center setNotificationCategories:categories];
+        NSLog(@"[MeheryPush] registered default notification categories");
+    }];
+}
+
 static void MeheryInstallHooks(void) {
     Class cls = NSClassFromString(@"UnityAppController");
     if (cls == Nil) {
@@ -689,10 +792,10 @@ extern "C" void MeheryClearPendingOpen(void) {
     [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"mehery_pending_open"];
 }
 
-@interface MeheryInAppView : UIView <WKNavigationDelegate, WKScriptMessageHandler>
+@interface MeheryInAppView : UIView <WKNavigationDelegate, WKScriptMessageHandler, UIGestureRecognizerDelegate>
 @end
 
-static CGRect MeheryInAppFrame(UIView* host, NSString* kind, NSString* align);
+static CGRect MeheryInAppFrame(UIView* host, NSString* kind, NSString* align, int widthPct, int heightPct);
 
 @interface MeheryExpandIcon : UIView
 @end
@@ -705,14 +808,16 @@ static CGRect MeheryInAppFrame(UIView* host, NSString* kind, NSString* align);
         return nil;
     }
     self.backgroundColor = UIColor.clearColor;
+    self.opaque = NO;
+    self.contentMode = UIViewContentModeRedraw;
     self.userInteractionEnabled = YES;
     return self;
 }
 
 - (void)drawRect:(CGRect)rect {
     CGFloat size = MIN(rect.size.width, rect.size.height);
-    UIBezierPath* box = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, size, size) cornerRadius:size * 0.16];
-    [[UIColor colorWithWhite:0.07 alpha:1] setFill];
+    UIBezierPath* box = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, size, size) cornerRadius:size * 0.2];
+    [[UIColor colorWithWhite:0 alpha:0.54] setFill];
     [box fill];
     UIBezierPath* glyph = [UIBezierPath bezierPath];
     CGFloat pad = size * 0.28;
@@ -810,6 +915,7 @@ static NSString* MeheryFirstImageURL(NSString* html) {
 }
 
 static UIImage* MeheryUprightImage(UIImage* source);
+static UIImage* MeheryCropToArtwork(UIImage* source, UIColor** outFill);
 
 static CGRect MeheryFitRect(CGSize image, CGRect area) {
     if (image.width < 1.0 || image.height < 1.0 || area.size.width < 1.0 || area.size.height < 1.0) {
@@ -828,18 +934,23 @@ static CGRect MeheryFitRect(CGSize image, CGRect area) {
     UIButton* _expandClose;
     UIButton* _bannerClose;
     UIImageView* _photo;
+    UIImage* _pipSource;
     MeheryExpandIcon* _expandIcon;
     NSString* _html;
     NSString* _kind;
     NSString* _align;
+    int _widthPct;
+    int _heightPct;
     BOOL _didLoad;
     BOOL _didClose;
     BOOL _tapOutside;
     BOOL _expanded;
+    BOOL _draggable;
+    BOOL _floaterDragged;
     NSTimeInterval _appearedAt;
 }
 
-- (instancetype)initWithHtml:(NSString*)html kind:(NSString*)kind align:(NSString*)align cross:(NSString*)cross crossBg:(NSString*)crossBg crossBorder:(NSString*)crossBorder {
+- (instancetype)initWithHtml:(NSString*)html kind:(NSString*)kind align:(NSString*)align cross:(NSString*)cross crossBg:(NSString*)crossBg crossBorder:(NSString*)crossBorder draggable:(BOOL)draggable widthPct:(int)widthPct heightPct:(int)heightPct {
     self = [super initWithFrame:CGRectZero];
     if (self == nil) {
         return nil;
@@ -848,6 +959,10 @@ static CGRect MeheryFitRect(CGSize image, CGRect area) {
     _html = html ?: @"";
     _kind = kind ?: @"";
     _align = align ?: @"";
+    _widthPct = widthPct;
+    _heightPct = heightPct;
+    _draggable = draggable && [_kind isEqualToString:@"floater"];
+    _floaterDragged = NO;
     _tapOutside = [_kind isEqualToString:@"tooltip"] || [_kind isEqualToString:@"floater"] || [_kind isEqualToString:@"bottomsheet"] || [_kind isEqualToString:@"banner"];
     _backdrop = [UIButton buttonWithType:UIButtonTypeCustom];
     if ([_kind isEqualToString:@"roadblock"]) {
@@ -855,6 +970,10 @@ static CGRect MeheryFitRect(CGSize image, CGRect area) {
         _backdrop.backgroundColor = UIColor.blackColor;
     } else {
         _backdrop.backgroundColor = [_kind isEqualToString:@"bottomsheet"] ? [UIColor colorWithWhite:0 alpha:0.45] : UIColor.clearColor;
+    }
+    // Inline is a strip over the game — let touches outside the strip fall through.
+    if ([_kind isEqualToString:@"inline"]) {
+        _backdrop.userInteractionEnabled = NO;
     }
     [_backdrop addTarget:self action:@selector(backdropTapped) forControlEvents:UIControlEventTouchUpInside];
     [self addSubview:_backdrop];
@@ -869,34 +988,66 @@ static CGRect MeheryFitRect(CGSize image, CGRect area) {
     _web.opaque = NO;
     _web.backgroundColor = UIColor.clearColor;
     _web.scrollView.backgroundColor = UIColor.clearColor;
+    // Hide until campaign background image is ready (avoids solid-color flash).
+    _web.alpha = 0;
     if (@available(iOS 15.0, *)) {
         _web.underPageBackgroundColor = UIColor.clearColor;
     }
     _web.scrollView.bounces = NO;
     _web.scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    if ([_kind isEqualToString:@"floater"]) {
+        // Floater is a rounded rectangle (140×220), optionally draggable.
+        _web.scrollView.scrollEnabled = NO;
+        _web.layer.cornerRadius = 16;
+        _web.layer.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner | kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
+        _web.clipsToBounds = YES;
+        if (_draggable) {
+            _web.scrollView.scrollEnabled = NO;
+            _web.scrollView.delaysContentTouches = NO;
+            _web.scrollView.canCancelContentTouches = NO;
+            UIPanGestureRecognizer* pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(floaterPanned:)];
+            pan.delegate = self;
+            pan.cancelsTouchesInView = NO;
+            // Attach to the scroll view so drag works over HTML/video content.
+            [_web.scrollView addGestureRecognizer:pan];
+        }
+    }
     if ([_kind isEqualToString:@"pip"]) {
         _web.scrollView.scrollEnabled = NO;
         _web.layer.cornerRadius = 16;
         _web.clipsToBounds = YES;
         _photo = [[UIImageView alloc] initWithFrame:CGRectZero];
-        _photo.contentMode = UIViewContentModeScaleAspectFit;
+        _photo.contentMode = UIViewContentModeScaleAspectFill;
         _photo.clipsToBounds = YES;
         _photo.layer.cornerRadius = 16;
-        _photo.backgroundColor = UIColor.blackColor;
+        _photo.backgroundColor = UIColor.clearColor;
         _photo.hidden = YES;
         _appearedAt = [NSProcessInfo processInfo].systemUptime;
         [self addSubview:_photo];
-        _expandIcon = [[MeheryExpandIcon alloc] initWithFrame:CGRectMake(0, 0, 20, 20)];
-        _expandIcon.hidden = YES;
+        _pipHit = [UIButton buttonWithType:UIButtonTypeCustom];
+        _pipHit.backgroundColor = UIColor.clearColor;
+        [_pipHit addTarget:self action:@selector(pipTapped) forControlEvents:UIControlEventTouchUpInside];
+        [self addSubview:_pipHit];
+        // Compact PiP uses a visible 32pt expand control (not the close X).
+        _expandIcon = [[MeheryExpandIcon alloc] initWithFrame:CGRectMake(0, 0, 32, 32)];
+        _expandIcon.hidden = NO;
+        _expandIcon.userInteractionEnabled = YES;
         [_expandIcon addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(pipTapped)]];
         [self addSubview:_expandIcon];
-        _expandClose = [UIButton buttonWithType:UIButtonTypeSystem];
-        _expandClose.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
+        _expandClose = [UIButton buttonWithType:UIButtonTypeCustom];
+        UIColor* icon = MeheryParseColor(cross, UIColor.whiteColor);
+        UIColor* background = MeheryParseColor(crossBg, [UIColor colorWithWhite:0 alpha:0.54]);
+        _expandClose.backgroundColor = background;
         [_expandClose setTitle:@"×" forState:UIControlStateNormal];
-        [_expandClose setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-        _expandClose.titleLabel.font = [UIFont systemFontOfSize:18 weight:UIFontWeightSemibold];
-        _expandClose.layer.cornerRadius = 14;
+        [_expandClose setTitleColor:icon forState:UIControlStateNormal];
+        _expandClose.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
+        _expandClose.layer.cornerRadius = 12;
         _expandClose.clipsToBounds = YES;
+        UIColor* border = MeheryParseColor(crossBorder, nil);
+        if (crossBorder.length > 0 && border != nil) {
+            _expandClose.layer.borderWidth = 1;
+            _expandClose.layer.borderColor = border.CGColor;
+        }
         _expandClose.hidden = YES;
         [_expandClose addTarget:self action:@selector(closeTapped) forControlEvents:UIControlEventTouchUpInside];
         [self addSubview:_expandClose];
@@ -905,19 +1056,22 @@ static CGRect MeheryFitRect(CGSize image, CGRect area) {
         _web.scrollView.scrollEnabled = NO;
     }
     [self addSubview:_web];
-    if ([_kind isEqualToString:@"banner"] || [_kind isEqualToString:@"roadblock"]) {
+    // Native overlay X for banner, roadblock, and bottomsheet.
+    if ([_kind isEqualToString:@"banner"] || [_kind isEqualToString:@"roadblock"] || [_kind isEqualToString:@"bottomsheet"]) {
         _bannerClose = [UIButton buttonWithType:UIButtonTypeCustom];
         UIColor* icon = MeheryParseColor(cross, UIColor.whiteColor);
         UIColor* background = MeheryParseColor(crossBg, [UIColor colorWithWhite:0 alpha:0.54]);
         _bannerClose.backgroundColor = background;
         [_bannerClose setTitle:@"×" forState:UIControlStateNormal];
         [_bannerClose setTitleColor:icon forState:UIControlStateNormal];
-        _bannerClose.titleLabel.font = [UIFont systemFontOfSize:[_kind isEqualToString:@"roadblock"] ? 12 : 16 weight:UIFontWeightRegular];
-        _bannerClose.layer.cornerRadius = 12;
+        // Simple 24pt circle; thin ring only when campaign supplies a border color.
+        CGFloat closeSide = 24.0;
+        _bannerClose.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
+        _bannerClose.layer.cornerRadius = closeSide * 0.5;
         _bannerClose.clipsToBounds = YES;
         UIColor* border = MeheryParseColor(crossBorder, nil);
         if (crossBorder.length > 0 && border != nil) {
-            _bannerClose.layer.borderWidth = 1;
+            _bannerClose.layer.borderWidth = 1.0;
             _bannerClose.layer.borderColor = border.CGColor;
         }
         [_bannerClose addTarget:self action:@selector(closeTapped) forControlEvents:UIControlEventTouchUpInside];
@@ -930,36 +1084,62 @@ static CGRect MeheryFitRect(CGSize image, CGRect area) {
     [super layoutSubviews];
     _backdrop.frame = self.bounds;
     if (_expanded && [_kind isEqualToString:@"pip"]) {
+        // Full-phone resolution overlay (expand compact PiP to edge-to-edge).
+        self.frame = self.superview != nil ? self.superview.bounds : self.frame;
         self.backgroundColor = UIColor.blackColor;
         _backdrop.backgroundColor = UIColor.blackColor;
+        _backdrop.frame = self.bounds;
         _web.frame = self.bounds;
         _web.layer.cornerRadius = 0;
+        _web.hidden = !_photo.hidden;
         _photo.frame = self.bounds;
         _photo.layer.cornerRadius = 0;
+        // Expanded: fit full creative (Android-style) so edge text is not cropped.
         _photo.contentMode = UIViewContentModeScaleAspectFit;
-        _photo.backgroundColor = UIColor.blackColor;
+        if (_photo.backgroundColor == nil || CGColorGetAlpha(_photo.backgroundColor.CGColor) < 0.01) {
+            _photo.backgroundColor = UIColor.blackColor;
+        }
+        _pipHit.hidden = YES;
         _expandIcon.hidden = YES;
         _expandClose.hidden = NO;
-        _expandClose.frame = CGRectMake(self.bounds.size.width - 48, 16, 28, 28);
-        [self bringSubviewToFront:_photo];
+        CGFloat top = self.safeAreaInsets.top + 8;
+        _expandClose.frame = CGRectMake(self.bounds.size.width - 40, top, 24, 24);
+        if (!_photo.hidden) {
+            [self bringSubviewToFront:_photo];
+        } else {
+            [self bringSubviewToFront:_web];
+        }
         [self bringSubviewToFront:_expandClose];
     } else {
-        _web.frame = MeheryInAppFrame(self, _kind, _align);
+        if (!(_floaterDragged && [_kind isEqualToString:@"floater"])) {
+            _web.frame = MeheryInAppFrame(self, _kind, _align, _widthPct, _heightPct);
+        }
         _photo.frame = _web.frame;
         _photo.layer.cornerRadius = 16;
-        _photo.contentMode = UIViewContentModeScaleAspectFit;
-        _expandIcon.hidden = _photo == nil || _photo.hidden;
-        _expandIcon.frame = CGRectMake(CGRectGetMaxX(_web.frame) - 26, CGRectGetMinY(_web.frame) + 6, 20, 20);
-        if (_photo != nil) {
-            [self bringSubviewToFront:_photo];
-        }
-        if (_expandIcon != nil) {
+        _photo.contentMode = UIViewContentModeScaleAspectFill;
+        if ([_kind isEqualToString:@"pip"]) {
+            _pipHit.frame = _web.frame;
+            _pipHit.hidden = NO;
+            _expandIcon.hidden = NO;
+            _expandIcon.frame = CGRectMake(CGRectGetMaxX(_web.frame) - 40, CGRectGetMinY(_web.frame) + 8, 32, 32);
+            if (!_photo.hidden) {
+                [self bringSubviewToFront:_photo];
+            }
+            [self bringSubviewToFront:_pipHit];
             [self bringSubviewToFront:_expandIcon];
         }
         if (_bannerClose != nil) {
             if ([_kind isEqualToString:@"roadblock"]) {
-                CGFloat top = self.safeAreaInsets.top + 8;
-                _bannerClose.frame = CGRectMake(self.bounds.size.width - 40, top, 24, 24);
+                // Absolute phone top-right first; content is padded below this chip.
+                CGFloat side = 24.0;
+                CGFloat inset = 12.0;
+                CGFloat top = self.safeAreaInsets.top + 2.0;
+                _bannerClose.layer.cornerRadius = side * 0.5;
+                _bannerClose.frame = CGRectMake(self.bounds.size.width - side - inset, top, side, side);
+                [self bringSubviewToFront:_bannerClose];
+            } else if ([_kind isEqualToString:@"bottomsheet"]) {
+                // Bottomsheet close: top-right of the sheet, above video.
+                _bannerClose.frame = CGRectMake(CGRectGetMaxX(_web.frame) - 32, CGRectGetMinY(_web.frame) + 8, 24, 24);
             } else {
                 _bannerClose.frame = CGRectMake(CGRectGetMaxX(_web.frame) - 28, CGRectGetMinY(_web.frame) + 4, 24, 24);
             }
@@ -971,13 +1151,62 @@ static CGRect MeheryFitRect(CGSize image, CGRect area) {
     }
 }
 
+- (void)floaterPanned:(UIPanGestureRecognizer*)pan {
+    if (!_draggable || ![_kind isEqualToString:@"floater"]) {
+        return;
+    }
+    CGPoint delta = [pan translationInView:self];
+    CGRect frame = _web.frame;
+    CGFloat margin = 12;
+    CGFloat minX = margin;
+    CGFloat maxX = self.bounds.size.width - frame.size.width - margin;
+    CGFloat minY = margin;
+    CGFloat maxY = self.bounds.size.height - frame.size.height - margin;
+    if (maxX < minX) maxX = minX;
+    if (maxY < minY) maxY = minY;
+    frame.origin.x = MIN(maxX, MAX(minX, frame.origin.x + delta.x));
+    frame.origin.y = MIN(maxY, MAX(minY, frame.origin.y + delta.y));
+    _web.frame = frame;
+    _floaterDragged = YES;
+    [pan setTranslation:CGPointZero inView:self];
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer*)gestureRecognizer shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer*)otherGestureRecognizer {
+    return _draggable;
+}
+
 - (void)pipTapped {
-    if ([NSProcessInfo processInfo].systemUptime - _appearedAt < 0.6) {
+    if (_expanded) {
+        return;
+    }
+    if ([NSProcessInfo processInfo].systemUptime - _appearedAt < 0.35) {
         return;
     }
     _expanded = YES;
     _pipHit.hidden = YES;
+    _expandIcon.hidden = YES;
+    [self applyPipPhotoPresentation];
+    if (self.superview != nil) {
+        self.frame = self.superview.bounds;
+        self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [self.superview bringSubviewToFront:self];
+    }
     [self setNeedsLayout];
+    [self layoutIfNeeded];
+    if (!_web.hidden) {
+        // Match Android expanded PiP: contain so title/copy in the creative stays on-screen.
+        [_web evaluateJavaScript:
+         @"(function(){try{var html=document.documentElement,body=document.body;if(!html||!body)return;"
+         "html.style.margin='0';html.style.padding='0';html.style.width='100%';html.style.height='100%';html.style.overflow='hidden';html.style.background='#000';"
+         "body.style.margin='0';body.style.padding='0';body.style.width='100%';body.style.height='100%';body.style.overflow='hidden';body.style.background='#000';"
+         "body.style.transform='none';body.style.position='relative';"
+         "var images=document.querySelectorAll('img,video');for(var i=0;i<images.length;i++){"
+         "var m=images[i];m.style.position='absolute';m.style.left='0';m.style.top='0';m.style.right='0';m.style.bottom='0';"
+         "m.style.width='100%';m.style.height='100%';m.style.maxWidth='none';m.style.maxHeight='none';"
+         "m.style.objectFit='contain';m.style.objectPosition='center';}"
+         "}catch(e){}})();"
+         completionHandler:nil];
+    }
 }
 
 - (void)didMoveToWindow {
@@ -997,7 +1226,7 @@ static CGRect MeheryFitRect(CGSize image, CGRect area) {
         NSURL* url = imageUrl.length > 0 ? [NSURL URLWithString:imageUrl] : nil;
         if (url != nil) {
             _photo.hidden = NO;
-            _photo.backgroundColor = UIColor.blackColor;
+            _photo.backgroundColor = UIColor.clearColor;
             _web.hidden = YES;
             _expandIcon.hidden = NO;
             [self setNeedsLayout];
@@ -1014,11 +1243,13 @@ static CGRect MeheryFitRect(CGSize image, CGRect area) {
                     if (image == nil) {
                         view->_web.hidden = NO;
                         view->_photo.hidden = YES;
-                        view->_expandIcon.hidden = YES;
+                        view->_expandIcon.hidden = view->_expanded;
                         [view loadPage];
+                        [view setNeedsLayout];
                         return;
                     }
-                    view->_photo.image = image;
+                    view->_pipSource = image;
+                    [view applyPipPhotoPresentation];
                     if (view.superview != nil) {
                         view.layer.zPosition = 2000;
                         [view.superview bringSubviewToFront:view];
@@ -1032,10 +1263,57 @@ static CGRect MeheryFitRect(CGSize image, CGRect area) {
     [self loadPage];
 }
 
+- (void)applyPipPhotoPresentation {
+    if (_photo == nil || _pipSource == nil) {
+        return;
+    }
+    if (_expanded) {
+        // Same idea as Android cropToArtwork + FIT_CENTER: trim empty borders, never crop text.
+        UIColor* fill = nil;
+        UIImage* shown = MeheryCropToArtwork(_pipSource, &fill);
+        _photo.image = shown ?: _pipSource;
+        _photo.contentMode = UIViewContentModeScaleAspectFit;
+        _photo.backgroundColor = fill ?: UIColor.blackColor;
+        self.backgroundColor = _photo.backgroundColor;
+        _backdrop.backgroundColor = _photo.backgroundColor;
+    } else {
+        _photo.image = _pipSource;
+        _photo.contentMode = UIViewContentModeScaleAspectFill;
+        _photo.backgroundColor = UIColor.clearColor;
+    }
+}
+
 - (void)loadPage {
     NSString* page = _html ?: @"";
     if ([_kind isEqualToString:@"banner"]) {
         page = MeheryBannerPage(page, _align);
+    } else if ([_kind isEqualToString:@"floater"]) {
+        // Layout inside the 140×220 rounded card (not full device width).
+        NSString* floaterCss =
+            @"<meta name=\"viewport\" content=\"width=140, initial-scale=1, maximum-scale=1\">"
+            "<style id=\"mehery-floater-fit\">"
+            "html,body{margin:0 !important;padding:0 !important;width:100% !important;height:100% !important;"
+            "overflow:hidden !important;background:transparent !important;background-color:transparent !important;"
+            "border-radius:16px !important;}"
+            "#mehery-campaign-bg-layer{display:none !important;}"
+            "img,video,.hero-video{position:absolute !important;left:0 !important;top:0 !important;right:0 !important;bottom:0 !important;"
+            "width:100% !important;height:100% !important;max-width:none !important;max-height:none !important;"
+            "object-fit:cover !important;object-position:center center !important;margin:0 !important;padding:0 !important;"
+            "background:transparent !important;border-radius:16px !important;}"
+            "</style>";
+        NSString* lower = page.lowercaseString;
+        if ([lower rangeOfString:@"<head>"].location != NSNotFound) {
+            NSRange head = [lower rangeOfString:@"<head>"];
+            page = [page stringByReplacingCharactersInRange:NSMakeRange(head.location, head.length) withString:[@"<head>" stringByAppendingString:floaterCss]];
+        } else if ([lower rangeOfString:@"<html"].location != NSNotFound) {
+            NSRange htmlTag = [page rangeOfString:@"<html" options:NSCaseInsensitiveSearch];
+            NSRange close = [page rangeOfString:@">" options:0 range:NSMakeRange(htmlTag.location, page.length - htmlTag.location)];
+            if (close.location != NSNotFound) {
+                page = [page stringByReplacingCharactersInRange:NSMakeRange(close.location + 1, 0) withString:[@"<head>" stringByAppendingString:[floaterCss stringByAppendingString:@"</head>"]]];
+            }
+        } else {
+            page = [NSString stringWithFormat:@"<!DOCTYPE html><html><head>%@</head><body>%@</body></html>", floaterCss, page];
+        }
     } else if ([page rangeOfString:@"<html" options:NSCaseInsensitiveSearch].location == NSNotFound) {
         page = [NSString stringWithFormat:@"<!DOCTYPE html><html><head><meta name=\"viewport\" content=\"width=device-width, initial-scale=1, maximum-scale=1\"><style>html,body{margin:0;padding:0;width:100%%;height:100%%;background:transparent;}</style></head><body>%@</body></html>", page];
     }
@@ -1058,21 +1336,198 @@ static CGRect MeheryFitRect(CGSize image, CGRect area) {
 }
 
 - (void)userContentController:(WKUserContentController*)userContentController didReceiveScriptMessage:(WKScriptMessage*)message {
+    NSString* body = [message.body isKindOfClass:[NSString class]] ? (NSString*)message.body : @"";
+    // CTA posts JSON {event,data:{label,value}}; plain http(s) is link navigation.
+    if ([body hasPrefix:@"{"] || [body hasPrefix:@"http://"] || [body hasPrefix:@"https://"]) {
+        UnitySendMessage("MeheryPush", "OnInAppLink", body.UTF8String);
+        [self removeFromSuperview];
+        return;
+    }
     [self closeTapped];
 }
 
 - (void)webView:(WKWebView*)webView didFinishNavigation:(WKNavigation*)navigation {
-    NSString* script = @"(function(){document.addEventListener('click',function(e){var t=e.target;if(!t||!t.closest)return;if(t.closest('.close,.close-btn,.btn-close,.banner-close,.cross,[data-close]')){e.preventDefault();if(window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.InAppChannel){window.webkit.messageHandlers.InAppChannel.postMessage('close');}}},true);})();";
-    if ([_kind isEqualToString:@"banner"]) {
-        script = [script stringByAppendingString:@"(function(){var nodes=document.querySelectorAll('.close,.close-btn,.btn-close,.banner-close,.cross,[data-close],[data-dismiss]');for(var i=0;i<nodes.length;i++){nodes[i].style.setProperty('display','none','important');}})();"];
-    }
-    if ([_kind isEqualToString:@"pip"]) {
-        script = [script stringByAppendingString:@"(function(){var images=document.querySelectorAll('img,video');for(var i=0;i<images.length;i++){images[i].style.objectFit='contain';images[i].style.width='100%';images[i].style.height='100%';}})();"];
+    NSString* script = @"(function(){"
+        "function meheryPost(msg){if(window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.InAppChannel){window.webkit.messageHandlers.InAppChannel.postMessage(msg);}}"
+        "function meheryCtaUrl(el){if(!el)return '';var u=el.getAttribute('data-url')||el.getAttribute('data-href')||el.getAttribute('href')||el.getAttribute('formaction')||el.getAttribute('value')||'';if(!u&&el.dataset){u=el.dataset.url||el.dataset.href||'';}if(!u){var a=el.closest&&el.closest('a[href]');if(a)u=a.getAttribute('href')||'';}if(!u){var nested=el.querySelector&&el.querySelector('a[href]');if(nested)u=nested.getAttribute('href')||'';}return (u||'').trim();}"
+        "function meheryCtaPost(eventType,lab,val){var v=(val||'').toString().trim();var l=(lab||'').toString().trim();"
+        "if(v.indexOf('http://')===0||v.indexOf('https://')===0){meheryPost(JSON.stringify({event:eventType||'cta',timestamp:Date.now(),data:{url:'',label:l,value:v}}));}"
+        "else{meheryPost('close');}}"
+        "function meheryPrimaryCtaLabel(){var b=document.querySelector('button.cta,a.cta,.cta-btn,.banner-cta,[data-cta]');"
+        "return b?((b.innerText||b.textContent||'').trim()):'';}"
+        "window.handleClick=function(eventType,lab,val){var l=(lab||'').toString().trim()||meheryPrimaryCtaLabel();meheryCtaPost(eventType,l,val);};"
+        "document.addEventListener('click',function(e){var t=e.target;if(!t||!t.closest)return;"
+        "if(t.closest('.close,.close-btn,.btn-close,.banner-close,.cross,[data-close],[data-dismiss]')){e.preventDefault();meheryPost('close');return;}"
+        "var video=t.closest('video,.hero-video');"
+        "if(video){var wrap=video.closest('a[href]');var url=meheryCtaUrl(wrap)||meheryCtaUrl(video);"
+        "if(!url){var cta=document.querySelector('button.cta,a.cta,.cta-btn,.banner-cta,[data-cta]');url=meheryCtaUrl(cta);}"
+        "if(url){e.preventDefault();e.stopPropagation();meheryCtaPost('cta',meheryPrimaryCtaLabel(),url);}return;}"
+        "var button=t.closest('button.cta,.cta,.cta-btn,.banner-cta,[data-cta],a.cta');"
+        "if(!button)return;"
+        "var url=meheryCtaUrl(button);"
+        "var lab=(button.innerText||button.textContent||'').trim()||meheryPrimaryCtaLabel();"
+        "e.preventDefault();"
+        "meheryCtaPost('cta',lab,url);"
+        "},true);"
+        "})();";
+    if ([_kind isEqualToString:@"banner"] || [_kind isEqualToString:@"bottomsheet"] || [_kind isEqualToString:@"roadblock"]) {
+        // Native overlay X; hide HTML closes so video cannot cover a faint in-page X.
+        script = [script stringByAppendingString:@"(function(){var nodes=document.querySelectorAll('.close,.close-btn,.btn-close,.banner-close,.cross,.x,[data-close],[data-dismiss]');for(var i=0;i<nodes.length;i++){nodes[i].style.setProperty('display','none','important');}})();"];
     }
     if ([_kind isEqualToString:@"roadblock"]) {
-        script = [script stringByAppendingString:@"(function(){document.addEventListener('click',function(e){var t=e.target;if(!t||!t.closest)return;var button=t.closest('button.cta');if(!button)return;e.preventDefault();if(window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.InAppChannel){window.webkit.messageHandlers.InAppChannel.postMessage('close');}},true);})();"];
+        // Roadblock: keep admin text + CTA visible; carousel stays in-flow with dark dots under media.
+        script = [script stringByAppendingString:
+            @"(function(){"
+            "var bg=document.getElementById('mehery-campaign-bg-layer');"
+            "if(bg){bg.style.setProperty('position','fixed','important');bg.style.setProperty('inset','0','important');"
+            "bg.style.setProperty('width','100%','important');bg.style.setProperty('height','100%','important');"
+            "bg.style.setProperty('background-size','cover','important');bg.style.setProperty('background-position','center','important');}"
+            "document.documentElement.style.setProperty('overflow','auto','important');"
+            "if(document.body){document.body.style.setProperty('overflow','auto','important');}"
+            "var clearTop='calc(env(safe-area-inset-top, 0px) + 36px)';"
+            "var skip={'mehery-campaign-bg-layer':1,'mehery-roadblock-x':1,'mehery-video-carousel':1};"
+            "var kids=document.body?document.body.children:[];"
+            "for(var k=0;k<kids.length;k++){var el=kids[k];if(!el||!el.tagName)continue;"
+            "var id=el.id||'';var tag=(el.tagName||'').toLowerCase();"
+            "if(skip[id]||tag==='style'||tag==='script')continue;"
+            "el.style.setProperty('padding-top',clearTop,'important');el.style.setProperty('box-sizing','border-box','important');"
+            "el.style.setProperty('padding-left','0','important');el.style.setProperty('padding-right','0','important');"
+            "el.style.setProperty('position','relative','important');el.style.setProperty('z-index','3','important');}"
+            "var textNodes=document.querySelectorAll('.l1,.l2,.l3,.title,.lines,h1,h2,p,a,.cta,button.cta,a.cta,.actions');"
+            "for(var t=0;t<textNodes.length;t++){textNodes[t].style.setProperty('visibility','visible','important');"
+            "textNodes[t].style.setProperty('opacity','1','important');textNodes[t].style.setProperty('z-index','3','important');"
+            "textNodes[t].style.setProperty('position','relative','important');"
+            "textNodes[t].style.setProperty('padding-left','16px','important');textNodes[t].style.setProperty('padding-right','16px','important');}"
+            "var imgs=document.querySelectorAll('img:not(.mehery-full-image)');"
+            "for(var i=0;i<imgs.length;i++){var im=imgs[i];"
+            "im.style.setProperty('object-fit','contain','important');"
+            "im.style.setProperty('max-height','55vh','important');im.style.setProperty('width','100%','important');"
+            "im.style.setProperty('height','auto','important');im.style.setProperty('position','relative','important');}"
+            "var nodes=Array.prototype.slice.call(document.querySelectorAll('video,.hero-video'));"
+            "function styleInFlow(v){"
+            "v.style.setProperty('position','relative','important');"
+            "v.style.setProperty('left','0','important');v.style.setProperty('right','0','important');"
+            "v.style.setProperty('top','auto','important');v.style.setProperty('bottom','auto','important');"
+            "v.style.setProperty('width','100%','important');v.style.setProperty('max-width','100%','important');"
+            "v.style.setProperty('max-height','58vh','important');v.style.setProperty('height','auto','important');"
+            "v.style.setProperty('margin','8px 0','important');v.style.setProperty('padding','0','important');"
+            "v.style.setProperty('object-fit','contain','important');"
+            "v.style.setProperty('display','block','important');v.style.setProperty('z-index','2','important');"
+            "v.style.setProperty('box-sizing','border-box','important');}"
+            "if(nodes.length>1){"
+            "if(window.__meheryVidCarouselV4)return;window.__meheryVidCarouselV4=1;"
+            "var wrap=document.getElementById('mehery-video-carousel');"
+            "if(!wrap){wrap=document.createElement('div');wrap.id='mehery-video-carousel';"
+            "wrap.style.cssText='position:relative;width:100%;max-width:100%;margin:0;padding:0;display:flex;flex-direction:column;align-items:stretch;z-index:2;touch-action:pan-y;box-sizing:border-box;';"
+            "var host=nodes[0].parentNode;if(host){host.insertBefore(wrap,nodes[0]);}else{document.body.appendChild(wrap);}"
+            "for(var i=0;i<nodes.length;i++){wrap.appendChild(nodes[i]);}}"
+            "var hideDots=document.querySelectorAll('.carousel-dots,.swiper-pagination,.slider-dots,.slick-dots,.dots');"
+            "for(var h=0;h<hideDots.length;h++){if(hideDots[h].id!=='mehery-carousel-dots'){hideDots[h].style.setProperty('display','none','important');}}"
+            "var dots=document.getElementById('mehery-carousel-dots');"
+            "if(!dots){dots=document.createElement('div');dots.id='mehery-carousel-dots';wrap.appendChild(dots);}"
+            "else if(dots.parentNode!==wrap){wrap.appendChild(dots);}"
+            "dots.style.cssText='display:flex !important;gap:8px;justify-content:center;align-items:center;margin:10px auto 4px;z-index:5;min-height:12px;position:relative;visibility:visible;opacity:1;';"
+            "var idx=0,busy=false,watchdog=null,startX=0;"
+            "function clearWatch(){if(watchdog){clearTimeout(watchdog);watchdog=null;}}"
+            "function goTo(n){if(busy)return;busy=true;clearWatch();idx=((n%nodes.length)+nodes.length)%nodes.length;paint();setTimeout(function(){busy=false;},350);}"
+            "function goNext(){goTo(idx+1);}function goPrev(){goTo(idx-1);}"
+            "function armWatch(){clearWatch();watchdog=setTimeout(function(){goNext();},4000);}"
+            "function syncDots(){dots.innerHTML='';for(var d=0;d<nodes.length;d++){var s=document.createElement('span');"
+            "s.className=(d===idx)?'active':'';"
+            "s.style.cssText='width:8px;height:8px;border-radius:50%;display:inline-block;background:'+(d===idx?'#222':'rgba(0,0,0,.28)')+';';"
+            "(function(di){s.onclick=function(ev){if(ev)ev.stopPropagation();goTo(di);};})(d);dots.appendChild(s);}}"
+            "function paint(){for(var i=0;i<nodes.length;i++){var on=(i===idx);var v=nodes[i];styleInFlow(v);"
+            "v.style.setProperty('display',on?'block':'none','important');"
+            "v.removeAttribute('loop');v.loop=false;v.muted=true;v.playsInline=true;v.setAttribute('playsinline','');v.controls=false;"
+            "if(on){try{v.currentTime=0;}catch(e){}var p=v.play();if(p&&p.catch)p.catch(function(){});}else{try{v.pause();}catch(e){}}}"
+            "syncDots();armWatch();}"
+            "wrap.addEventListener('touchstart',function(e){if(!e.changedTouches||!e.changedTouches.length)return;startX=e.changedTouches[0].clientX;},{passive:true});"
+            "wrap.addEventListener('touchend',function(e){if(!e.changedTouches||!e.changedTouches.length)return;"
+            "var dx=e.changedTouches[0].clientX-startX;if(Math.abs(dx)<40)return;if(dx<0)goNext();else goPrev();},{passive:true});"
+            "paint();return;}"
+            "for(var i=0;i<nodes.length;i++){styleInFlow(nodes[i]);}"
+            "})();"];
     }
-    [webView evaluateJavaScript:script completionHandler:nil];
+    if ([_kind isEqualToString:@"pip"]) {
+        NSString* fit = _expanded ? @"contain" : @"cover";
+        NSString* bg = _expanded ? @"#000" : @"transparent";
+        script = [script stringByAppendingString:[NSString stringWithFormat:
+            @"(function(){try{var html=document.documentElement,body=document.body;"
+            "if(html){html.style.margin='0';html.style.padding='0';html.style.width='100%%';html.style.height='100%%';html.style.overflow='hidden';html.style.background='%@';}"
+            "if(body){body.style.margin='0';body.style.padding='0';body.style.width='100%%';body.style.height='100%%';body.style.overflow='hidden';body.style.background='%@';}"
+            "var images=document.querySelectorAll('img,video');for(var i=0;i<images.length;i++){var m=images[i];"
+            "m.style.position='absolute';m.style.left='0';m.style.top='0';m.style.right='0';m.style.bottom='0';"
+            "m.style.width='100%%';m.style.height='100%%';m.style.maxWidth='none';m.style.maxHeight='none';"
+            "m.style.objectFit='%@';m.style.objectPosition='center';}"
+            "}catch(e){}})();", bg, bg, fit]];
+    }
+    if ([_kind isEqualToString:@"floater"]) {
+        // Fill the 140×220 card; center-crop video/image so template edges are not empty/cropped oddly.
+        script = [script stringByAppendingString:
+            @"(function(){try{var html=document.documentElement,body=document.body;"
+            "if(html){html.style.setProperty('margin','0','important');html.style.setProperty('padding','0','important');"
+            "html.style.setProperty('width','100%','important');html.style.setProperty('height','100%','important');"
+            "html.style.setProperty('overflow','hidden','important');html.style.setProperty('background','transparent','important');}"
+            "if(body){body.style.setProperty('margin','0','important');body.style.setProperty('padding','0','important');"
+            "body.style.setProperty('width','100%','important');body.style.setProperty('height','100%','important');"
+            "body.style.setProperty('overflow','hidden','important');body.style.setProperty('background','transparent','important');"
+            "body.style.setProperty('background-image','none','important');}"
+            "var layer=document.getElementById('mehery-campaign-bg-layer');if(layer&&layer.parentNode){layer.parentNode.removeChild(layer);}"
+            "var media=document.querySelectorAll('img,video,.hero-video');"
+            "for(var i=0;i<media.length;i++){var m=media[i];"
+            "m.controls=false;m.removeAttribute('controls');m.muted=true;m.playsInline=true;m.setAttribute('playsinline','');"
+            "m.style.setProperty('position','absolute','important');m.style.setProperty('left','0','important');"
+            "m.style.setProperty('top','0','important');m.style.setProperty('right','0','important');m.style.setProperty('bottom','0','important');"
+            "m.style.setProperty('width','100%','important');m.style.setProperty('height','100%','important');"
+            "m.style.setProperty('max-width','none','important');m.style.setProperty('max-height','none','important');"
+            "m.style.setProperty('object-fit','cover','important');m.style.setProperty('object-position','center center','important');"
+            "m.style.setProperty('margin','0','important');m.style.setProperty('padding','0','important');"
+            "m.style.setProperty('background','transparent','important');"
+            "try{var p=m.play&&m.play();if(p&&p.catch)p.catch(function(){});}catch(e){}}"
+            "}"
+            "}catch(e){}})();"];
+    }
+    if ([_kind isEqualToString:@"inline"]) {
+        script = [script stringByAppendingString:
+            @"(function(){try{var html=document.documentElement,body=document.body;"
+            "if(html){html.style.setProperty('background','transparent','important');html.style.setProperty('background-color','transparent','important');html.style.setProperty('background-image','none','important');}"
+            "if(body){body.style.setProperty('background','transparent','important');body.style.setProperty('background-color','transparent','important');body.style.setProperty('background-image','none','important');}"
+            "var layer=document.getElementById('mehery-campaign-bg-layer');if(layer&&layer.parentNode){layer.parentNode.removeChild(layer);}"
+            "}catch(e){}})();"];
+    }
+    // Wait for campaign background image (if any), mark ready, then reveal (no solid-color flash).
+    script = [script stringByAppendingString:
+        @"(function(){function mark(){try{document.documentElement.classList.add('mehery-bg-ready');if(document.body)document.body.classList.add('mehery-bg-ready');}catch(e){}}"
+        "return new Promise(function(resolve){try{"
+        "var urls={},nodes=document.querySelectorAll('html,body,#mehery-campaign-bg-layer,.sheet,.preview-wrapper,.pop-up-dimensions,.banner-wrapper,.inline-wrapper,.inline-card,.roadblock-wrapper,.bottomsheet-wrapper');"
+        "for(var i=0;i<nodes.length;i++){var bi=window.getComputedStyle(nodes[i]).backgroundImage||'';"
+        "var m=bi.match(/url\\([\"']?(https?:\\/\\/[^\"')]+)[\"']?\\)/i);if(m&&m[1])urls[m[1]]=1;}"
+        "var imgs=document.querySelectorAll('img[src]');for(var j=0;j<imgs.length;j++){if(imgs[j].src&&imgs[j].src.indexOf('http')===0)urls[imgs[j].src]=1;}"
+        "var list=Object.keys(urls);if(!list.length){mark();resolve('none');return;}"
+        "var left=list.length,done=false;function finish(){if(done)return;done=true;mark();resolve('ok');}"
+        "setTimeout(finish,2200);"
+        "list.forEach(function(u){var img=new Image();img.onload=function(){if(--left<=0)finish();};img.onerror=function(){if(--left<=0)finish();};img.src=u;});"
+        "}catch(e){mark();resolve('err');}});})();"];
+    __weak MeheryInAppView* weakSelf = self;
+    void (^reveal)(void) = ^{
+        MeheryInAppView* view = weakSelf;
+        if (view == nil || view->_web == nil) {
+            return;
+        }
+        if (view->_web.alpha > 0.95) {
+            return;
+        }
+        [UIView animateWithDuration:0.12 animations:^{
+            view->_web.alpha = 1;
+        }];
+    };
+    [webView evaluateJavaScript:script completionHandler:^(id result, NSError* error) {
+        (void)result;
+        (void)error;
+        reveal();
+    }];
+    // Safety: never leave the overlay invisible if JS promise handling fails.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), reveal);
 }
 
 - (void)webView:(WKWebView*)webView decidePolicyForNavigationAction:(WKNavigationAction*)navigationAction decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
@@ -1100,6 +1555,95 @@ static UIImage* MeheryUprightImage(UIImage* source) {
     [source drawInRect:CGRectMake(0, 0, source.size.width, source.size.height)];
     UIImage* image = UIGraphicsGetImageFromCurrentImageContext();
     UIGraphicsEndImageContext();
+    return image ?: source;
+}
+
+// Port of Android cropToArtwork: trim near-uniform border so FIT shows more creative without clipping text.
+static UIImage* MeheryCropToArtwork(UIImage* source, UIColor** outFill) {
+    if (outFill != nil) {
+        *outFill = UIColor.blackColor;
+    }
+    if (source == nil) {
+        return nil;
+    }
+    CGImageRef cg = source.CGImage;
+    if (cg == nil) {
+        return source;
+    }
+    size_t width = CGImageGetWidth(cg);
+    size_t height = CGImageGetHeight(cg);
+    if (width < 2 || height < 2) {
+        return source;
+    }
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    size_t bytesPerRow = width * 4;
+    unsigned char* pixels = (unsigned char*)calloc(height * bytesPerRow, 1);
+    if (pixels == nil || space == nil) {
+        if (space != nil) CGColorSpaceRelease(space);
+        free(pixels);
+        return source;
+    }
+    CGContextRef ctx = CGBitmapContextCreate(pixels, width, height, 8, bytesPerRow, space, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(space);
+    if (ctx == nil) {
+        free(pixels);
+        return source;
+    }
+    CGContextDrawImage(ctx, CGRectMake(0, 0, width, height), cg);
+    CGContextRelease(ctx);
+
+    #define MEHERY_PX(x, y) (pixels + ((y) * bytesPerRow) + ((x) * 4))
+    int samples[6][2] = {{1,1},{(int)width-2,1},{1,(int)height-2},{(int)width-2,(int)height-2},{(int)width/2,1},{(int)width/2,(int)height-2}};
+    long red = 0, green = 0, blue = 0;
+    int count = 0;
+    for (int i = 0; i < 6; i++) {
+        unsigned char* p = MEHERY_PX(samples[i][0], samples[i][1]);
+        if (p[3] < 128) continue;
+        red += p[0]; green += p[1]; blue += p[2];
+        count++;
+    }
+    int baseR = count > 0 ? (int)(red / count) : 0;
+    int baseG = count > 0 ? (int)(green / count) : 0;
+    int baseB = count > 0 ? (int)(blue / count) : 0;
+    if (outFill != nil) {
+        *outFill = [UIColor colorWithRed:baseR / 255.0 green:baseG / 255.0 blue:baseB / 255.0 alpha:1.0];
+    }
+    int step = (int)MAX(1, MIN((int)width, (int)height) / 240);
+    int minX = (int)width, minY = (int)height, maxX = 0, maxY = 0;
+    for (int y = 0; y < (int)height; y += step) {
+        for (int x = 0; x < (int)width; x += step) {
+            unsigned char* p = MEHERY_PX(x, y);
+            if (p[3] < 128) continue;
+            int distance = abs((int)p[0] - baseR) + abs((int)p[1] - baseG) + abs((int)p[2] - baseB);
+            if (distance < 48) continue;
+            if (x < minX) minX = x;
+            if (y < minY) minY = y;
+            if (x > maxX) maxX = x;
+            if (y > maxY) maxY = y;
+        }
+    }
+    #undef MEHERY_PX
+    if (maxX <= minX || maxY <= minY) {
+        free(pixels);
+        return source;
+    }
+    int padX = MAX(step * 2, (maxX - minX) / 12);
+    int padY = MAX(step * 2, (maxY - minY) / 12);
+    minX = MAX(0, minX - padX);
+    minY = MAX(0, minY - padY);
+    maxX = MIN((int)width - 1, maxX + padX);
+    maxY = MIN((int)height - 1, maxY + padY);
+    free(pixels);
+    if (maxX - minX > (int)width * 0.9f && maxY - minY > (int)height * 0.9f) {
+        return source;
+    }
+    CGRect crop = CGRectMake(minX, minY, maxX - minX + 1, maxY - minY + 1);
+    CGImageRef cropped = CGImageCreateWithImageInRect(cg, crop);
+    if (cropped == nil) {
+        return source;
+    }
+    UIImage* image = [UIImage imageWithCGImage:cropped scale:source.scale orientation:UIImageOrientationUp];
+    CGImageRelease(cropped);
     return image ?: source;
 }
 
@@ -1157,14 +1701,28 @@ static void MeheryPlaceOnScreen(UIView* view, UIView* gl) {
     NSLog(@"[MeheryPush] place hold=%d host=%@ bounds=%@", hold, NSStringFromCGRect(host.bounds), NSStringFromCGRect(view.bounds));
 }
 
-static CGRect MeheryInAppFrame(UIView* host, NSString* kind, NSString* align) {
+static CGRect MeheryInAppFrame(UIView* host, NSString* kind, NSString* align, int widthPct, int heightPct) {
     CGRect bounds = host.bounds;
     CGFloat width = bounds.size.width;
     CGFloat height = bounds.size.height;
     CGFloat top = host.safeAreaInsets.top;
-    if ([kind isEqualToString:@"tooltip"] || [kind isEqualToString:@"floater"]) {
-        CGFloat cardWidth = MIN(280, width - 24);
-        CGFloat cardHeight = 160;
+    if ([kind isEqualToString:@"tooltip"]) {
+        // Default: centered card with room for the bottom arrow.
+        CGFloat cardWidth = MIN(300, width - 32);
+        CGFloat cardHeight = 190;
+        CGFloat margin = 16;
+        CGFloat x = (width - cardWidth) * 0.5f;
+        CGFloat y = (height - cardHeight) * 0.5f;
+        if ([align containsString:@"left"]) x = margin;
+        else if ([align containsString:@"right"]) x = width - cardWidth - margin;
+        if ([align containsString:@"top"]) y = top + margin;
+        else if ([align containsString:@"bottom"]) y = height - cardHeight - margin;
+        return CGRectMake(x, y, cardWidth, cardHeight);
+    }
+    if ([kind isEqualToString:@"floater"]) {
+        // Floater: rounded rectangle 140×220 with 12pt margin.
+        CGFloat cardWidth = 140;
+        CGFloat cardHeight = 220;
         CGFloat margin = 12;
         CGFloat x = width - cardWidth - margin;
         CGFloat y = top + margin;
@@ -1193,6 +1751,25 @@ static CGRect MeheryInAppFrame(UIView* host, NSString* kind, NSString* align) {
     if ([kind isEqualToString:@"bottomsheet"]) {
         return CGRectMake(0, height * 0.4f, width, height * 0.6f);
     }
+    if ([kind isEqualToString:@"inline"]) {
+        // Always centered; L/R margins; width/height from admin % when provided.
+        CGFloat sideMargin = 16;
+        CGFloat maxW = MAX(120, width - sideMargin * 2);
+        CGFloat maxH = MAX(80, height * 0.5f);
+        CGFloat cardWidth = maxW;
+        CGFloat cardHeight = 140;
+        if (widthPct > 0 && widthPct <= 100) {
+            cardWidth = floor(width * (widthPct / 100.0f));
+        }
+        if (heightPct > 0 && heightPct <= 100) {
+            cardHeight = floor(height * (heightPct / 100.0f));
+        }
+        cardWidth = MAX(120, MIN(cardWidth, maxW));
+        cardHeight = MAX(80, MIN(cardHeight, maxH));
+        CGFloat x = floor((width - cardWidth) * 0.5f);
+        CGFloat y = floor((height - cardHeight) * 0.5f);
+        return CGRectMake(x, y, cardWidth, cardHeight);
+    }
     return bounds;
 }
 
@@ -1203,13 +1780,16 @@ extern "C" void MeheryHideInApp(void) {
     });
 }
 
-extern "C" void MeheryShowInApp(const char* kind, const char* html, const char* align, const char* cross, const char* crossBg, const char* crossBorder) {
+extern "C" void MeheryShowInApp(const char* kind, const char* html, const char* align, const char* cross, const char* crossBg, const char* crossBorder, int draggable, int widthPct, int heightPct) {
     NSString* kindText = kind == NULL ? @"" : [NSString stringWithUTF8String:kind];
     NSString* htmlText = html == NULL ? @"" : [NSString stringWithUTF8String:html];
     NSString* alignText = align == NULL ? @"" : [NSString stringWithUTF8String:align];
     NSString* crossText = cross == NULL ? @"" : [NSString stringWithUTF8String:cross];
     NSString* crossBgText = crossBg == NULL ? @"" : [NSString stringWithUTF8String:crossBg];
     NSString* crossBorderText = crossBorder == NULL ? @"" : [NSString stringWithUTF8String:crossBorder];
+    BOOL drag = draggable != 0;
+    int wPct = widthPct;
+    int hPct = heightPct;
     dispatch_async(dispatch_get_main_queue(), ^{
         UIView* gl = UnityGetGLView();
         if (gl == nil || htmlText.length == 0) {
@@ -1217,15 +1797,16 @@ extern "C" void MeheryShowInApp(const char* kind, const char* html, const char* 
             return;
         }
         [s_inApp removeFromSuperview];
-        MeheryInAppView* view = [[MeheryInAppView alloc] initWithHtml:htmlText kind:kindText align:alignText cross:crossText crossBg:crossBgText crossBorder:crossBorderText];
+        MeheryInAppView* view = [[MeheryInAppView alloc] initWithHtml:htmlText kind:kindText align:alignText cross:crossText crossBg:crossBgText crossBorder:crossBorderText draggable:drag widthPct:wPct heightPct:hPct];
         MeheryPlaceOnScreen(view, gl);
         s_inApp = view;
-        NSLog(@"[MeheryPush] in-app kind=%@ bounds=%@ orient=%d html=%lu", kindText, NSStringFromCGRect(view.bounds), (int)UnityCurrentOrientation(), (unsigned long)htmlText.length);
+        NSLog(@"[MeheryPush] in-app kind=%@ drag=%d size=%dx%d bounds=%@ orient=%d html=%lu", kindText, (int)drag, wPct, hPct, NSStringFromCGRect(view.bounds), (int)UnityCurrentOrientation(), (unsigned long)htmlText.length);
     });
 }
 
 extern "C" void MeheryRequestPushPermission(void) {
     MeheryInstallDelegate();
+    MeheryRegisterDefaultCategories();
     NSString* pending = [[NSUserDefaults standardUserDefaults] stringForKey:@"mehery_pending_open"];
     if (pending.length > 0) {
         [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"mehery_pending_open"];
@@ -1235,6 +1816,7 @@ extern "C" void MeheryRequestPushPermission(void) {
     [center requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionBadge | UNAuthorizationOptionSound)
                            completionHandler:^(BOOL granted, NSError* error) {
         dispatch_async(dispatch_get_main_queue(), ^{
+            MeheryRegisterDefaultCategories();
             [[UIApplication sharedApplication] registerForRemoteNotifications];
         });
     }];

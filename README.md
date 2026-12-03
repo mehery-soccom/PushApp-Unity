@@ -2,7 +2,7 @@
 
 Unity SDK for push notifications, event tracking, and in-app messages (popup, banner, PiP, roadblock, bottomsheet, tooltip, inline).
 
-**Documentation site:** [https://docs.mehery.com/guide/pushapp/](https://docs.mehery.com/guide/pushapp/) — hosted on [MeherY docs](https://docs.mehery.com/guide/pushapp/); technical guide in this repo under [`docs/`](docs/) (see [docs/Mehery-Unity-SDK-Technical-Guide.md](docs/Mehery-Unity-SDK-Technical-Guide.md)).
+**Documentation site:** [https://docs.mehery.com/guide/pushapp/](https://docs.mehery.com/guide/pushapp/) — hosted on [MeherY docs](https://docs.mehery.com/guide/pushapp/); technical guide in this repo under [`docs/`](docs/) (see [docs/Mehery-Unity-SDK-Technical-Guide.md](docs/Mehery-Unity-SDK-Technical-Guide.md)). Copy-paste code examples: [docs/PushApp-Unity-SDK-Code-Integration-Examples.md](docs/PushApp-Unity-SDK-Code-Integration-Examples.md).
 
 ---
 
@@ -185,6 +185,16 @@ After the Unity iOS export, add those two Xcode targets and point them at the pa
 # Part 2 — Implementation
 
 C# code to wire the SDK into your game. Complete Part 1 first.
+
+---
+
+## Code Integration Examples
+
+For copy-paste C# examples covering SDK initialization, device registration, login/logout, event tracking, push notification handling, and in-app messages:
+
+**[View Code Integration Examples](docs/PushApp-Unity-SDK-Code-Integration-Examples.md)**
+
+That document is the customer-facing companion to this README. Use the **Basic push** sample as the full working reference.
 
 ---
 
@@ -382,11 +392,34 @@ client.PollInApp(messages =>
         message.Align,
         message.CrossColor,
         message.CrossBgColor,
-        message.CrossBorderColor);
+        message.CrossBorderColor,
+        message.Draggable);
 });
 ```
 
-Empty HTML shows nothing. Close / link callbacks arrive on `MeheryPushNative.InAppClosed` and `MeheryPushNative.InAppLink`. Track with `client.TrackInApp(...)`.
+Empty HTML shows nothing. Close / link callbacks arrive on `MeheryPushNative.InAppClosed` and `MeheryPushNative.InAppLink`.
+
+**Button CTA** — track with the **button name** as `ctaId`, URL as `button_id`, then open the URL:
+
+```csharp
+// After parsing InAppLink JSON: label = button name, value = URL
+client.TrackInApp(message, "cta", buttonName, url);
+if (url.StartsWith("http://") || url.StartsWith("https://"))
+{
+    Application.OpenURL(url);
+}
+MeheryPushNative.HideInApp();
+```
+
+**Background / image click** with campaign `notification_url` — track `open`, not `cta`:
+
+```csharp
+client.TrackInApp(message, "open", notificationUrl);
+Application.OpenURL(notificationUrl);
+MeheryPushNative.HideInApp();
+```
+
+Full JSON parse + inbox queue: import package sample **Basic push**.
 
 ---
 
@@ -395,7 +428,9 @@ Empty HTML shows nothing. Close / link callbacks arrive on `MeheryPushNative.InA
 ```csharp
 void OnNotificationOpen(string destination)
 {
-    // Open the matching screen / deep link from the payload
+    MeheryPushNative.ClearPendingOpen();
+    var page = (destination ?? "").Trim().TrimStart('/');
+    // Route "shop", "play", … or open a full URL when destination contains "://"
 }
 ```
 
@@ -437,7 +472,8 @@ Or import the package sample **Basic push** for a complete walkthrough scene.
 
 `0.1.0` — see [CHANGELOG.md](CHANGELOG.md) for release notes.
 
-Full setup walkthrough: [docs/Mehery-Unity-SDK-Technical-Guide.md](docs/Mehery-Unity-SDK-Technical-Guide.md).
+Full setup walkthrough: [docs/Mehery-Unity-SDK-Technical-Guide.md](docs/Mehery-Unity-SDK-Technical-Guide.md).  
+Code snippets: [docs/PushApp-Unity-SDK-Code-Integration-Examples.md](docs/PushApp-Unity-SDK-Code-Integration-Examples.md).
 
 ## License
 

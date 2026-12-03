@@ -14,6 +14,7 @@ import android.os.Bundle;
 import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -31,14 +32,23 @@ import android.content.Intent;
 
 /**
  * Shows one in-app campaign above the Unity game.
- * A banner is only the top strip, the same height Flutter uses, with the X on that strip.
+ * A banner is only the top strip, with the X on that strip.
  */
 public final class MeheryInAppActivity extends Activity {
     static MeheryInAppActivity current;
     private String kind = "roadblock";
     private String html = "";
     private String align = "bottom-right";
+    private String crossColor = "";
+    private String crossBgColor = "";
+    private String crossBorderColor = "";
+    private int widthPct;
+    private int heightPct;
     private boolean expanded;
+    private boolean draggable;
+    private float dragLastX;
+    private float dragLastY;
+    private boolean floaterDragging;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -55,6 +65,21 @@ public final class MeheryInAppActivity extends Activity {
         if (html == null) {
             html = "";
         }
+        crossColor = getIntent().getStringExtra("cross");
+        if (crossColor == null) {
+            crossColor = "";
+        }
+        crossBgColor = getIntent().getStringExtra("cross_bg");
+        if (crossBgColor == null) {
+            crossBgColor = "";
+        }
+        crossBorderColor = getIntent().getStringExtra("cross_border");
+        if (crossBorderColor == null) {
+            crossBorderColor = "";
+        }
+        widthPct = getIntent().getIntExtra("width_pct", 0);
+        heightPct = getIntent().getIntExtra("height_pct", 0);
+        draggable = getIntent().getBooleanExtra("draggable", "floater".equals(kind));
         if (fullScreen()) {
             setTheme(android.R.style.Theme_Translucent_NoTitleBar);
         }
@@ -127,34 +152,36 @@ public final class MeheryInAppActivity extends Activity {
             attrs.dimAmount = 0.55f;
             window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
         } else if ("floater".equals(kind)) {
-            attrs.width = dp(260);
-            attrs.height = dp(200);
-            attrs.gravity = Gravity.TOP | Gravity.END;
-            attrs.y = statusBarHeight() + dp(12);
-            attrs.x = dp(12);
+            // Floater: rounded rectangle 140×220; NOT_TOUCH_MODAL so the game stays interactive.
+            attrs.width = dp(140);
+            attrs.height = dp(220);
+            placeFloater(attrs);
             attrs.dimAmount = 0f;
             window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
             window.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL);
         } else if ("tooltip".equals(kind)) {
-            attrs.width = (int) (screenWidth() * 0.78f);
-            attrs.height = dp(132);
-            attrs.gravity = Gravity.CENTER;
-            attrs.x = 0;
-            attrs.y = -dp(12);
+            attrs.width = Math.min(dp(300), screenWidth() - dp(32));
+            attrs.height = dp(190);
+            placeTooltip(attrs);
             attrs.dimAmount = 0f;
             window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
             window.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL);
             window.getDecorView().setBackgroundColor(Color.TRANSPARENT);
         } else if ("pip".equals(kind)) {
-            placePip(attrs);
+            if (expanded) {
+                attrs.width = screenWidth();
+                attrs.height = screenHeight();
+                attrs.gravity = Gravity.TOP | Gravity.START;
+                attrs.x = 0;
+                attrs.y = 0;
+                attrs.dimAmount = 0f;
+            } else {
+                placePip(attrs);
+            }
             window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
             window.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL);
         } else if ("inline".equals(kind)) {
-            attrs.width = screenWidth();
-            attrs.height = dp(140);
-            attrs.gravity = Gravity.CENTER;
-            attrs.x = 0;
-            attrs.y = 0;
+            placeInline(attrs);
             attrs.dimAmount = 0f;
             window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
             window.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL);
@@ -192,20 +219,26 @@ public final class MeheryInAppActivity extends Activity {
             lp.height = (int) (screenHeight() * 0.6f);
             lp.gravity = Gravity.BOTTOM | Gravity.START;
         } else if ("pip".equals(kind)) {
-            placePip(lp);
+            if (expanded) {
+                lp.width = screenWidth();
+                lp.height = screenHeight();
+                lp.gravity = Gravity.TOP | Gravity.START;
+                lp.x = 0;
+                lp.y = 0;
+            } else {
+                placePip(lp);
+            }
         } else if ("inline".equals(kind)) {
-            lp.width = screenWidth();
-            lp.height = dp(140);
-            lp.gravity = Gravity.CENTER;
-            lp.x = 0;
-            lp.y = 0;
+            placeInline(lp);
         } else if ("tooltip".equals(kind)) {
-            lp.width = (int) (screenWidth() * 0.78f);
-            lp.height = dp(132);
-            lp.gravity = Gravity.CENTER;
-            lp.x = 0;
-            lp.y = -dp(12);
-        } else if (!"floater".equals(kind)) {
+            lp.width = Math.min(dp(300), screenWidth() - dp(32));
+            lp.height = dp(190);
+            placeTooltip(lp);
+        } else if ("floater".equals(kind)) {
+            lp.width = dp(140);
+            lp.height = dp(220);
+            placeFloater(lp);
+        } else {
             lp.width = screenWidth();
             lp.height = screenHeight();
             lp.gravity = Gravity.TOP | Gravity.START;
@@ -213,6 +246,53 @@ public final class MeheryInAppActivity extends Activity {
             lp.dimAmount = 0f;
         }
         getWindowManager().updateViewLayout(decor, lp);
+    }
+
+    private void placeFloater(WindowManager.LayoutParams attrs) {
+        int margin = dp(12);
+        int width = attrs.width > 0 ? attrs.width : dp(140);
+        int height = attrs.height > 0 ? attrs.height : dp(220);
+        String place = align == null ? "top-right" : align;
+        attrs.gravity = Gravity.TOP | Gravity.START;
+        if (place.contains("left")) {
+            attrs.x = margin;
+        } else if (!place.contains("right")) {
+            attrs.x = Math.max(margin, (screenWidth() - width) / 2);
+        } else {
+            attrs.x = Math.max(margin, screenWidth() - width - margin);
+        }
+        if (place.contains("bottom")) {
+            attrs.y = Math.max(margin, screenHeight() - height - margin);
+        } else if (!place.contains("top") && place.contains("center")) {
+            attrs.y = Math.max(margin, (screenHeight() - height) / 2);
+        } else {
+            attrs.y = statusBarHeight() + margin;
+        }
+    }
+
+    // Tooltip defaults to screen center; room for card + bottom arrow.
+    private void placeTooltip(WindowManager.LayoutParams attrs) {
+        int margin = dp(16);
+        int width = attrs.width > 0 ? attrs.width : Math.min(dp(300), screenWidth() - dp(32));
+        int height = attrs.height > 0 ? attrs.height : dp(190);
+        String place = align == null || align.length() == 0 ? "center-center" : align;
+        attrs.width = width;
+        attrs.height = height;
+        attrs.gravity = Gravity.TOP | Gravity.START;
+        if (place.contains("left")) {
+            attrs.x = margin;
+        } else if (place.contains("right")) {
+            attrs.x = Math.max(margin, screenWidth() - width - margin);
+        } else {
+            attrs.x = Math.max(margin, (screenWidth() - width) / 2);
+        }
+        if (place.contains("top")) {
+            attrs.y = statusBarHeight() + margin;
+        } else if (place.contains("bottom")) {
+            attrs.y = Math.max(margin, screenHeight() - height - margin);
+        } else {
+            attrs.y = Math.max(margin, (screenHeight() - height) / 2);
+        }
     }
 
     private View build(final String kind, String html) {
@@ -249,11 +329,27 @@ public final class MeheryInAppActivity extends Activity {
             web.setBackgroundColor(Color.TRANSPARENT);
             web.setLayerType(View.LAYER_TYPE_SOFTWARE, null);
         }
+        if ("floater".equals(kind)) {
+            web.setBackgroundColor(Color.TRANSPARENT);
+            final float radius = dp(16);
+            web.setOutlineProvider(new android.view.ViewOutlineProvider() {
+                @Override
+                public void getOutline(View view, android.graphics.Outline outline) {
+                    outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), radius);
+                }
+            });
+            web.setClipToOutline(true);
+        }
+        // Hide until campaign background image is ready (avoids solid-color flash).
+        web.setAlpha(0f);
         web.addJavascriptInterface(new CloseBridge(), "InAppChannel");
         web.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageFinished(WebView view, String url) {
                 view.evaluateJavascript(closeScript(), null);
+                if ("roadblock".equals(kind)) {
+                    view.evaluateJavascript(roadblockVideoMarginScript(), null);
+                }
                 if ("pip".equals(kind) && !expanded) {
                     view.evaluateJavascript(pipFitScript(), null);
                 }
@@ -263,6 +359,15 @@ public final class MeheryInAppActivity extends Activity {
                 if ("inline".equals(kind)) {
                     view.evaluateJavascript(inlineFillScript(), null);
                 }
+                if ("floater".equals(kind)) {
+                    view.evaluateJavascript(floaterFitScript(), null);
+                }
+                view.evaluateJavascript(bgReadyScript(), new android.webkit.ValueCallback<String>() {
+                    @Override
+                    public void onReceiveValue(String value) {
+                        view.animate().alpha(1f).setDuration(120).start();
+                    }
+                });
             }
 
             @Override
@@ -280,11 +385,15 @@ public final class MeheryInAppActivity extends Activity {
             }
         });
         web.loadDataWithBaseURL("https://localhost/", page(kind, html), "text/html", "utf-8", null);
+        if ("floater".equals(kind) && draggable) {
+            enableFloaterDrag(root);
+        }
         String imageUrl = ("pip".equals(kind) && html.toLowerCase().indexOf("<video") < 0) ? firstImageUrl(html) : "";
         if (imageUrl.length() > 0) {
             root.setBackgroundColor(expanded ? Color.BLACK : Color.TRANSPARENT);
             ImageView photo = new ImageView(this);
-            photo.setScaleType(expanded ? ImageView.ScaleType.FIT_CENTER : ImageView.ScaleType.CENTER_CROP);
+            // Fill the PiP card / fullscreen width (no letterboxed black bars).
+            photo.setScaleType(ImageView.ScaleType.CENTER_CROP);
             photo.setBackgroundColor(expanded ? Color.BLACK : Color.TRANSPARENT);
             if (expanded) {
                 FrameLayout.LayoutParams full = new FrameLayout.LayoutParams(screenWidth(), screenHeight());
@@ -324,12 +433,15 @@ public final class MeheryInAppActivity extends Activity {
         }
 
         if ("pip".equals(kind) && !expanded) {
+            // Compact PiP expand control is 32dp, top-right above the creative.
             ExpandIcon icon = new ExpandIcon(this);
-            FrameLayout.LayoutParams iconParams = new FrameLayout.LayoutParams(dp(20), dp(20));
+            FrameLayout.LayoutParams iconParams = new FrameLayout.LayoutParams(dp(32), dp(32));
             iconParams.gravity = Gravity.TOP | Gravity.END;
-            iconParams.topMargin = dp(6);
-            iconParams.rightMargin = dp(6);
+            iconParams.topMargin = dp(8);
+            iconParams.rightMargin = dp(8);
             icon.setLayoutParams(iconParams);
+            icon.setElevation(dp(8));
+            icon.setContentDescription("Expand");
             icon.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View view) {
@@ -348,27 +460,39 @@ public final class MeheryInAppActivity extends Activity {
             return root;
         }
 
+        // Native overlay X for banner, roadblock, and bottomsheet.
         TextView close = new TextView(this);
         close.setText("×");
-        close.setTextColor(Color.WHITE);
+        close.setTextColor(parseColor(crossColor, Color.WHITE));
         close.setGravity(Gravity.CENTER);
         close.setIncludeFontPadding(false);
-        close.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        close.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         GradientDrawable circle = new GradientDrawable();
         circle.setShape(GradientDrawable.OVAL);
-        circle.setColor(0x8A000000);
+        circle.setColor(parseColor(crossBgColor, 0x8A000000));
+        int border = parseColor(crossBorderColor, Color.TRANSPARENT);
+        if (crossBorderColor != null && crossBorderColor.length() > 0 && border != Color.TRANSPARENT) {
+            circle.setStroke(dp(1), border);
+        }
         close.setBackground(circle);
         int closeSize = dp(24);
         FrameLayout.LayoutParams closeParams = new FrameLayout.LayoutParams(closeSize, closeSize);
         closeParams.gravity = Gravity.TOP | Gravity.END;
-        if ("bottomsheet".equals(kind)) {
-            closeParams.topMargin = screenHeight() - (int) (screenHeight() * 0.64f) + dp(10);
+        // Roadblock: match dashboard — inset from screen edge so the ring does not touch the template.
+        if (banner) {
+            closeParams.topMargin = dp(4);
+            closeParams.rightMargin = dp(8);
+        } else if ("roadblock".equals(kind)) {
+            // Absolute phone top-right first; content is padded below this chip.
+            closeParams.topMargin = statusBarHeight() + dp(2);
+            closeParams.rightMargin = dp(12);
+            close.setElevation(dp(8));
         } else {
-            closeParams.topMargin = banner ? dp(4) : statusBarHeight() + dp(8);
+            closeParams.topMargin = dp(8);
+            closeParams.rightMargin = dp(8);
         }
-        closeParams.rightMargin = dp(12);
         close.setLayoutParams(closeParams);
-        close.setElevation(dp(6));
+        close.setElevation(dp(8));
         close.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View view) {
@@ -379,13 +503,116 @@ public final class MeheryInAppActivity extends Activity {
         return root;
     }
 
+    private static int parseColor(String value, int fallback) {
+        if (value == null) {
+            return fallback;
+        }
+        String text = value.trim();
+        if (text.length() == 0) {
+            return fallback;
+        }
+        try {
+            if (text.startsWith("#")) {
+                if (text.length() == 7 || text.length() == 9) {
+                    return Color.parseColor(text);
+                }
+                if (text.length() == 4) {
+                    char r = text.charAt(1);
+                    char g = text.charAt(2);
+                    char b = text.charAt(3);
+                    return Color.parseColor("#" + r + r + g + g + b + b);
+                }
+            }
+            if (text.startsWith("rgba") || text.startsWith("rgb")) {
+                String inner = text.substring(text.indexOf('(') + 1, text.indexOf(')'));
+                String[] parts = inner.split(",");
+                if (parts.length >= 3) {
+                    int r = (int) Double.parseDouble(parts[0].trim());
+                    int g = (int) Double.parseDouble(parts[1].trim());
+                    int b = (int) Double.parseDouble(parts[2].trim());
+                    int a = parts.length >= 4 ? (int) (Double.parseDouble(parts[3].trim()) * 255.0) : 255;
+                    return Color.argb(a, r, g, b);
+                }
+            }
+            return Color.parseColor(text);
+        } catch (Exception ignored) {
+            return fallback;
+        }
+    }
+
+    private void enableFloaterDrag(final View root) {
+        // Floater pan moves the 140×220 card within screen margins.
+        final View.OnTouchListener drag = new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View view, MotionEvent event) {
+                View decor = getWindow().getDecorView();
+                if (!(decor.getLayoutParams() instanceof WindowManager.LayoutParams)) {
+                    return false;
+                }
+                WindowManager.LayoutParams lp = (WindowManager.LayoutParams) decor.getLayoutParams();
+                int margin = dp(12);
+                int maxX = Math.max(margin, screenWidth() - lp.width - margin);
+                int maxY = Math.max(margin, screenHeight() - lp.height - margin);
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        dragLastX = event.getRawX();
+                        dragLastY = event.getRawY();
+                        floaterDragging = false;
+                        return false;
+                    case MotionEvent.ACTION_MOVE: {
+                        float dx = event.getRawX() - dragLastX;
+                        float dy = event.getRawY() - dragLastY;
+                        if (!floaterDragging && Math.abs(dx) < dp(4) && Math.abs(dy) < dp(4)) {
+                            return false;
+                        }
+                        floaterDragging = true;
+                        lp.gravity = Gravity.TOP | Gravity.START;
+                        int nextX = (int) (lp.x + dx);
+                        int nextY = (int) (lp.y + dy);
+                        if (nextX < margin) nextX = margin;
+                        if (nextY < margin) nextY = margin;
+                        if (nextX > maxX) nextX = maxX;
+                        if (nextY > maxY) nextY = maxY;
+                        lp.x = nextX;
+                        lp.y = nextY;
+                        getWindowManager().updateViewLayout(decor, lp);
+                        dragLastX = event.getRawX();
+                        dragLastY = event.getRawY();
+                        return true;
+                    }
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        boolean wasDragging = floaterDragging;
+                        floaterDragging = false;
+                        return wasDragging;
+                    default:
+                        return false;
+                }
+            }
+        };
+        root.setOnTouchListener(drag);
+        // WebView consumes touches — also listen there so drag works over the creative.
+        if (root instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) root;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View child = group.getChildAt(i);
+                if (child instanceof WebView) {
+                    child.setOnTouchListener(drag);
+                }
+            }
+        }
+    }
+
     private void expandPip() {
-        android.util.Log.i("MeheryPush", "pip expand");
+        android.util.Log.i("MeheryPush", "pip expand fullscreen");
         Intent intent = new Intent(this, MeheryInAppActivity.class);
         intent.putExtra("kind", "pip");
         intent.putExtra("html", html);
         intent.putExtra("align", align);
         intent.putExtra("expanded", true);
+        intent.putExtra("cross", crossColor);
+        intent.putExtra("cross_bg", crossBgColor);
+        intent.putExtra("cross_border", crossBorderColor);
         intent.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION);
         startActivity(intent);
         finish();
@@ -541,18 +768,20 @@ public final class MeheryInAppActivity extends Activity {
                         return;
                     }
                     decoded = rotateExif(decoded, data);
+                    // Compact fills the card; expanded matches prior Android behavior:
+                    // trim empty borders then FIT so edge text is never cropped.
                     final Bitmap bitmap = expanded ? cropToArtwork(decoded) : decoded;
+                    final int fill = expanded ? edgeColor(bitmap) : Color.TRANSPARENT;
                     runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
                             photo.setImageBitmap(bitmap);
-                            if (expanded) {
-                                photo.setScaleType(ImageView.ScaleType.FIT_CENTER);
-                                int fill = edgeColor(bitmap);
-                                photo.setBackgroundColor(fill);
-                                if (photo.getParent() instanceof View) {
-                                    ((View) photo.getParent()).setBackgroundColor(fill);
-                                }
+                            photo.setScaleType(expanded
+                                    ? ImageView.ScaleType.FIT_CENTER
+                                    : ImageView.ScaleType.CENTER_CROP);
+                            photo.setBackgroundColor(fill);
+                            if (expanded && photo.getParent() instanceof View) {
+                                ((View) photo.getParent()).setBackgroundColor(fill);
                             }
                         }
                     });
@@ -565,6 +794,28 @@ public final class MeheryInAppActivity extends Activity {
                 }
             }
         }).start();
+    }
+
+    /** Centered inline card with L/R margins; size from admin % when present. */
+    private void placeInline(WindowManager.LayoutParams attrs) {
+        int margin = dp(16);
+        int maxW = Math.max(dp(120), screenWidth() - margin * 2);
+        int maxH = Math.max(dp(80), (int) (screenHeight() * 0.5f));
+        int w = maxW;
+        int h = dp(140);
+        if (widthPct > 0 && widthPct <= 100) {
+            w = Math.round(screenWidth() * (widthPct / 100f));
+        }
+        if (heightPct > 0 && heightPct <= 100) {
+            h = Math.round(screenHeight() * (heightPct / 100f));
+        }
+        w = Math.max(dp(120), Math.min(w, maxW));
+        h = Math.max(dp(80), Math.min(h, maxH));
+        attrs.width = w;
+        attrs.height = h;
+        attrs.gravity = Gravity.CENTER;
+        attrs.x = 0;
+        attrs.y = 0;
     }
 
     private void placePip(WindowManager.LayoutParams attrs) {
@@ -649,46 +900,182 @@ public final class MeheryInAppActivity extends Activity {
         return (int) (value * getResources().getDisplayMetrics().density + 0.5f);
     }
 
+    /** Roadblock: in-flow media so admin text stays visible; carousel dots (dark) + auto-advance. */
+    private static String roadblockVideoMarginScript() {
+        return "(function(){try{"
+                + "var bg=document.getElementById('mehery-campaign-bg-layer');"
+                + "if(bg){bg.style.setProperty('position','fixed','important');bg.style.setProperty('inset','0','important');"
+                + "bg.style.setProperty('width','100%','important');bg.style.setProperty('height','100%','important');"
+                + "bg.style.setProperty('background-size','cover','important');bg.style.setProperty('background-position','center','important');}"
+                + "document.documentElement.style.setProperty('overflow','auto','important');"
+                + "if(document.body){document.body.style.setProperty('overflow','auto','important');}"
+                + "var clearTop='calc(env(safe-area-inset-top, 0px) + 36px)';"
+                + "var skip={};skip['mehery-campaign-bg-layer']=1;skip['mehery-roadblock-x']=1;skip['mehery-video-carousel']=1;"
+                + "var kids=document.body?document.body.children:[];"
+                + "for(var k=0;k<kids.length;k++){var el=kids[k];if(!el||!el.tagName)continue;"
+                + "var id=el.id||'';var tag=(el.tagName||'').toLowerCase();"
+                + "if(skip[id]||tag==='style'||tag==='script')continue;"
+                + "el.style.setProperty('padding-top',clearTop,'important');el.style.setProperty('box-sizing','border-box','important');"
+                + "el.style.setProperty('padding-left','0','important');el.style.setProperty('padding-right','0','important');"
+                + "el.style.setProperty('position','relative','important');el.style.setProperty('z-index','3','important');}"
+                + "var textNodes=document.querySelectorAll('.l1,.l2,.l3,.title,.lines,h1,h2,p,a,.cta,button.cta,a.cta,.actions');"
+                + "for(var t=0;t<textNodes.length;t++){textNodes[t].style.setProperty('visibility','visible','important');"
+                + "textNodes[t].style.setProperty('opacity','1','important');textNodes[t].style.setProperty('z-index','3','important');"
+                + "textNodes[t].style.setProperty('position','relative','important');"
+                + "textNodes[t].style.setProperty('padding-left','16px','important');textNodes[t].style.setProperty('padding-right','16px','important');}"
+                + "var imgs=document.querySelectorAll('img:not(.mehery-full-image)');"
+                + "for(var i=0;i<imgs.length;i++){var im=imgs[i];"
+                + "im.style.setProperty('object-fit','contain','important');"
+                + "im.style.setProperty('max-height','55vh','important');im.style.setProperty('width','100%','important');"
+                + "im.style.setProperty('height','auto','important');im.style.setProperty('position','relative','important');}"
+                + "var nodes=Array.prototype.slice.call(document.querySelectorAll('video,.hero-video'));"
+                + "function styleInFlow(v){"
+                + "v.style.setProperty('position','relative','important');"
+                + "v.style.setProperty('left','0','important');v.style.setProperty('right','0','important');"
+                + "v.style.setProperty('top','auto','important');v.style.setProperty('bottom','auto','important');"
+                + "v.style.setProperty('width','100%','important');v.style.setProperty('max-width','100%','important');"
+                + "v.style.setProperty('max-height','58vh','important');v.style.setProperty('height','auto','important');"
+                + "v.style.setProperty('margin','8px 0','important');v.style.setProperty('padding','0','important');"
+                + "v.style.setProperty('object-fit','contain','important');"
+                + "v.style.setProperty('display','block','important');v.style.setProperty('z-index','2','important');"
+                + "v.style.setProperty('box-sizing','border-box','important');}"
+                + "if(nodes.length>1){"
+                + "if(window.__meheryVidCarouselV4)return;window.__meheryVidCarouselV4=1;"
+                + "var wrap=document.getElementById('mehery-video-carousel');"
+                + "if(!wrap){wrap=document.createElement('div');wrap.id='mehery-video-carousel';"
+                + "wrap.style.cssText='position:relative;width:100%;max-width:100%;margin:0;padding:0;display:flex;flex-direction:column;align-items:stretch;z-index:2;touch-action:pan-y;box-sizing:border-box';';"
+                + "var host=nodes[0].parentNode;if(host){host.insertBefore(wrap,nodes[0]);}else{document.body.appendChild(wrap);}"
+                + "for(var i=0;i<nodes.length;i++){wrap.appendChild(nodes[i]);}}"
+                + "var hideDots=document.querySelectorAll('.carousel-dots,.swiper-pagination,.slider-dots,.slick-dots,.dots');"
+                + "for(var h=0;h<hideDots.length;h++){if(hideDots[h].id!=='mehery-carousel-dots'){hideDots[h].style.setProperty('display','none','important');}}"
+                + "var dots=document.getElementById('mehery-carousel-dots');"
+                + "if(!dots){dots=document.createElement('div');dots.id='mehery-carousel-dots';wrap.appendChild(dots);}"
+                + "else if(dots.parentNode!==wrap){wrap.appendChild(dots);}"
+                + "dots.style.cssText='display:flex !important;gap:8px;justify-content:center;align-items:center;margin:10px auto 4px;z-index:5;min-height:12px;position:relative;visibility:visible;opacity:1;';"
+                + "var idx=0,busy=false,watchdog=null,startX=0;"
+                + "function clearWatch(){if(watchdog){clearTimeout(watchdog);watchdog=null;}}"
+                + "function goTo(n){if(busy)return;busy=true;clearWatch();idx=((n%nodes.length)+nodes.length)%nodes.length;paint();setTimeout(function(){busy=false;},350);}"
+                + "function goNext(){goTo(idx+1);}function goPrev(){goTo(idx-1);}"
+                + "function armWatch(){clearWatch();watchdog=setTimeout(function(){goNext();},4000);}"
+                + "function syncDots(){dots.innerHTML='';for(var d=0;d<nodes.length;d++){var s=document.createElement('span');"
+                + "s.className=(d===idx)?'active':'';"
+                + "s.style.cssText='width:8px;height:8px;border-radius:50%;display:inline-block;background:'+(d===idx?'#222':'rgba(0,0,0,.28)')+';';"
+                + "(function(di){s.onclick=function(ev){if(ev)ev.stopPropagation();goTo(di);};})(d);dots.appendChild(s);}}"
+                + "function paint(){for(var i=0;i<nodes.length;i++){var on=(i===idx);var v=nodes[i];styleInFlow(v);"
+                + "v.style.setProperty('display',on?'block':'none','important');"
+                + "v.removeAttribute('loop');v.loop=false;v.muted=true;v.playsInline=true;v.setAttribute('playsinline','');v.controls=false;"
+                + "if(on){try{v.currentTime=0;}catch(e){}var p=v.play();if(p&&p.catch)p.catch(function(){});}else{try{v.pause();}catch(e){}}}"
+                + "syncDots();armWatch();}"
+                + "wrap.addEventListener('touchstart',function(e){if(!e.changedTouches||!e.changedTouches.length)return;startX=e.changedTouches[0].clientX;},{passive:true});"
+                + "wrap.addEventListener('touchend',function(e){if(!e.changedTouches||!e.changedTouches.length)return;"
+                + "var dx=e.changedTouches[0].clientX-startX;if(Math.abs(dx)<40)return;if(dx<0)goNext();else goPrev();},{passive:true});"
+                + "paint();return;}"
+                + "for(var i=0;i<nodes.length;i++){styleInFlow(nodes[i]);}"
+                + "}catch(e){}})();";
+    }
+
     private static String pipFitScript() {
         return "(function(){try{var html=document.documentElement,body=document.body;if(!html||!body)return;"
-                + "html.style.margin='0';html.style.padding='0';html.style.overflow='hidden';"
-                + "body.style.margin='0';body.style.overflow='hidden';body.style.transform='none';"
-                + "var bw=Math.max(body.scrollWidth,html.scrollWidth,body.offsetWidth);var bh=Math.max(body.scrollHeight,html.scrollHeight,body.offsetHeight);"
-                + "var vw=window.innerWidth,vh=window.innerHeight;if(!bw||!bh||!vw||!vh)return;var scale=Math.min(vw/bw,vh/bh);"
-                + "if(scale>=0.98)return;body.style.transformOrigin='top left';body.style.transform='scale('+scale+')';"
-                + "body.style.width=bw+'px';body.style.height=bh+'px';}catch(e){}})();";
+                + "html.style.margin='0';html.style.padding='0';html.style.width='100%';html.style.height='100%';html.style.overflow='hidden';"
+                + "body.style.margin='0';body.style.padding='0';body.style.width='100%';body.style.height='100%';body.style.overflow='hidden';"
+                + "body.style.transform='none';body.style.background='transparent';"
+                + "var images=document.querySelectorAll('img,video');for(var i=0;i<images.length;i++){var m=images[i];"
+                + "m.style.position='absolute';m.style.left='0';m.style.top='0';m.style.width='100%';m.style.height='100%';"
+                + "m.style.maxWidth='none';m.style.maxHeight='none';m.style.objectFit='cover';m.style.objectPosition='center';}"
+                + "}catch(e){}})();";
     }
 
     private static String pipExpandedFitScript() {
         return "(function(){try{var html=document.documentElement,body=document.body;if(!html||!body)return;"
                 + "html.style.margin='0';html.style.padding='0';html.style.width='100%';html.style.height='100%';html.style.overflow='hidden';html.style.background='#000';"
-                + "body.style.margin='0';body.style.padding='0';body.style.overflow='hidden';body.style.transform='none';body.style.position='static';body.style.width='100%';body.style.minHeight='100%';"
-                + "var images=document.querySelectorAll('img');for(var i=0;i<images.length;i++){images[i].style.maxWidth='100%';images[i].style.maxHeight='100%';images[i].style.objectFit='contain';images[i].style.objectPosition='center';}"
-                + "var bw=Math.max(body.scrollWidth,html.scrollWidth,body.offsetWidth,1);var bh=Math.max(body.scrollHeight,html.scrollHeight,body.offsetHeight,1);"
-                + "var vw=window.innerWidth,vh=window.innerHeight;if(!vw||!vh)return;var scale=Math.min(vw/bw,vh/bh);"
-                + "if(scale<1.02&&scale>0.98)return;body.style.transformOrigin='top left';body.style.transform='scale('+scale+')';body.style.position='absolute';"
-                + "body.style.left=((vw-bw*scale)/2)+'px';body.style.top=((vh-bh*scale)/2)+'px';}catch(e){}})();";
+                + "body.style.margin='0';body.style.padding='0';body.style.width='100%';body.style.height='100%';body.style.overflow='hidden';"
+                + "body.style.transform='none';body.style.position='relative';body.style.background='#000';"
+                + "var images=document.querySelectorAll('img,video');for(var i=0;i<images.length;i++){var m=images[i];"
+                + "m.style.position='absolute';m.style.left='0';m.style.top='0';m.style.width='100%';m.style.height='100%';"
+                + "m.style.maxWidth='none';m.style.maxHeight='none';m.style.objectFit='contain';m.style.objectPosition='center';}"
+                + "}catch(e){}})();";
+    }
+
+    private static String floaterFitScript() {
+        return "(function(){try{var html=document.documentElement,body=document.body;"
+                + "if(html){html.style.setProperty('margin','0','important');html.style.setProperty('padding','0','important');"
+                + "html.style.setProperty('width','100%','important');html.style.setProperty('height','100%','important');"
+                + "html.style.setProperty('overflow','hidden','important');html.style.setProperty('background','transparent','important');}"
+                + "if(body){body.style.setProperty('margin','0','important');body.style.setProperty('padding','0','important');"
+                + "body.style.setProperty('width','100%','important');body.style.setProperty('height','100%','important');"
+                + "body.style.setProperty('overflow','hidden','important');body.style.setProperty('background','transparent','important');"
+                + "body.style.setProperty('background-image','none','important');}"
+                + "var layer=document.getElementById('mehery-campaign-bg-layer');if(layer&&layer.parentNode){layer.parentNode.removeChild(layer);}"
+                + "var media=document.querySelectorAll('img,video,.hero-video');"
+                + "for(var i=0;i<media.length;i++){var m=media[i];"
+                + "m.controls=false;m.removeAttribute('controls');m.muted=true;m.playsInline=true;m.setAttribute('playsinline','');"
+                + "m.style.setProperty('position','absolute','important');m.style.setProperty('left','0','important');"
+                + "m.style.setProperty('top','0','important');m.style.setProperty('right','0','important');m.style.setProperty('bottom','0','important');"
+                + "m.style.setProperty('width','100%','important');m.style.setProperty('height','100%','important');"
+                + "m.style.setProperty('max-width','none','important');m.style.setProperty('max-height','none','important');"
+                + "m.style.setProperty('object-fit','cover','important');m.style.setProperty('object-position','center center','important');"
+                + "m.style.setProperty('margin','0','important');m.style.setProperty('padding','0','important');"
+                + "m.style.setProperty('background','transparent','important');"
+                + "try{var p=m.play&&m.play();if(p&&p.catch)p.catch(function(){});}catch(e){}}"
+                + "}"
+                + "}catch(e){}})();";
     }
 
     private static String inlineFillScript() {
         return "(function(){try{function white(c){if(!c)return false;var m=c.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([0-9.]+))?\\)/);if(!m)return false;if(m[4]!==undefined&&parseFloat(m[4])<0.08)return false;return +m[1]>245&&+m[2]>245&&+m[3]>245;}"
-                + "var nodes=document.querySelectorAll('html,body,body *');var colored=null;"
+                + "var html=document.documentElement,body=document.body;"
+                + "if(html){html.style.setProperty('background','transparent','important');html.style.setProperty('background-color','transparent','important');html.style.setProperty('background-image','none','important');html.style.margin='0';html.style.padding='0';html.style.width='100%';}"
+                + "if(body){body.style.setProperty('background','transparent','important');body.style.setProperty('background-color','transparent','important');body.style.setProperty('background-image','none','important');body.style.margin='0';body.style.padding='0';body.style.width='100%';}"
+                + "var layer=document.getElementById('mehery-campaign-bg-layer');if(layer&&layer.parentNode){layer.parentNode.removeChild(layer);}"
+                + "var nodes=document.querySelectorAll('body *');var colored=null;"
                 + "for(var i=0;i<nodes.length;i++){var el=nodes[i];var bg=window.getComputedStyle(el).backgroundColor;"
                 + "if(white(bg)){el.style.setProperty('background','transparent','important');el.style.setProperty('background-color','transparent','important');el.style.setProperty('box-shadow','none','important');}"
                 + "else if(bg&&bg!=='transparent'&&bg!=='rgba(0, 0, 0, 0)'){colored=el;}}"
-                + "var html=document.documentElement,body=document.body;if(html){html.style.margin='0';html.style.padding='0';html.style.width='100%';}"
-                + "if(body){body.style.margin='0';body.style.padding='0';body.style.width='100%';}"
                 + "if(colored){var node=colored;while(node){node.style.setProperty('width','100%','important');node.style.setProperty('max-width','none','important');node.style.setProperty('margin-left','0','important');node.style.setProperty('margin-right','0','important');node.style.setProperty('left','0','important');node.style.setProperty('right','0','important');node.style.setProperty('transform','none','important');node.style.setProperty('box-sizing','border-box','important');if(node===document.body||node===document.documentElement)break;node=node.parentElement;}}"
                 + "}catch(e){}})();";
     }
 
-    private static String closeScript() {
+    private static String bgReadyScript() {
+        return "(function(){function mark(){try{document.documentElement.classList.add('mehery-bg-ready');if(document.body)document.body.classList.add('mehery-bg-ready');}catch(e){}}"
+                + "return new Promise(function(resolve){try{"
+                + "var urls={},nodes=document.querySelectorAll('html,body,#mehery-campaign-bg-layer,.sheet,.preview-wrapper,.pop-up-dimensions,.banner-wrapper,.inline-wrapper,.inline-card,.roadblock-wrapper,.bottomsheet-wrapper');"
+                + "for(var i=0;i<nodes.length;i++){var bi=window.getComputedStyle(nodes[i]).backgroundImage||'';"
+                + "var m=bi.match(/url\\([\"']?(https?:\\/\\/[^\"')]+)[\"']?\\)/i);if(m&&m[1])urls[m[1]]=1;}"
+                + "var imgs=document.querySelectorAll('img[src]');for(var j=0;j<imgs.length;j++){if(imgs[j].src&&imgs[j].src.indexOf('http')===0)urls[imgs[j].src]=1;}"
+                + "var list=Object.keys(urls);if(!list.length){mark();resolve('none');return;}"
+                + "var left=list.length,done=false;function finish(){if(done)return;done=true;mark();resolve('ok');}"
+                + "setTimeout(finish,2200);"
+                + "list.forEach(function(u){var img=new Image();img.onload=function(){if(--left<=0)finish();};img.onerror=function(){if(--left<=0)finish();};img.src=u;});"
+                + "}catch(e){mark();resolve('err');}});})();";
+    }
+
+    private String closeScript() {
+        boolean hideHtmlClose = "banner".equals(kind) || "bottomsheet".equals(kind) || "roadblock".equals(kind);
         return "(function(){"
-                + "window.handleClick=function(){if(window.InAppChannel){InAppChannel.postMessage('close');}};"
+                + "window.__meheryHideHtmlClose=" + (hideHtmlClose ? "true" : "false") + ";"
+                + "function meheryPost(msg){if(window.InAppChannel){InAppChannel.postMessage(msg);}}"
+                + "function meheryCtaUrl(el){if(!el)return '';var u=el.getAttribute('data-url')||el.getAttribute('data-href')||el.getAttribute('href')||el.getAttribute('formaction')||el.getAttribute('value')||'';if(!u&&el.dataset){u=el.dataset.url||el.dataset.href||'';}if(!u){var a=el.closest&&el.closest('a[href]');if(a)u=a.getAttribute('href')||'';}if(!u){var nested=el.querySelector&&el.querySelector('a[href]');if(nested)u=nested.getAttribute('href')||'';}return (u||'').trim();}"
+                + "function meheryCtaPost(eventType,lab,val){var v=(val||'').toString().trim();var l=(lab||'').toString().trim();"
+                + "if(v.indexOf('http://')===0||v.indexOf('https://')===0){meheryPost(JSON.stringify({event:eventType||'cta',timestamp:Date.now(),data:{url:'',label:l,value:v}}));}"
+                + "else{meheryPost('close');}}"
+                + "function meheryPrimaryCtaLabel(){var b=document.querySelector('button.cta,a.cta,.cta-btn,.banner-cta,[data-cta]');"
+                + "return b?((b.innerText||b.textContent||'').trim()):'';}"
+                + "window.handleClick=function(eventType,lab,val){var l=(lab||'').toString().trim()||meheryPrimaryCtaLabel();meheryCtaPost(eventType,l,val);};"
+                + "if(window.__meheryHideHtmlClose){var nodes=document.querySelectorAll('.close,.close-btn,.btn-close,.banner-close,.cross,.x,[data-close],[data-dismiss]');for(var i=0;i<nodes.length;i++){nodes[i].style.setProperty('display','none','important');}}"
                 + "document.addEventListener('click',function(e){"
                 + "var t=e.target;if(!t||!t.closest)return;"
-                + "if(t.closest('.close,.close-btn,.btn-close,.banner-close,.cross,[data-close],[data-dismiss],[aria-label=\"Close\"]')){"
-                + "e.preventDefault();e.stopPropagation();window.handleClick();}"
+                + "if(t.closest('.close,.close-btn,.btn-close,.banner-close,.cross,.x,[data-close],[data-dismiss],[aria-label=\"Close\"]')){"
+                + "e.preventDefault();e.stopPropagation();meheryPost('close');return;}"
+                + "var video=t.closest('video,.hero-video');"
+                + "if(video){var wrap=video.closest('a[href]');var url=meheryCtaUrl(wrap)||meheryCtaUrl(video);"
+                + "if(!url){var cta=document.querySelector('button.cta,a.cta,.cta-btn,.banner-cta,[data-cta]');url=meheryCtaUrl(cta);}"
+                + "if(url){e.preventDefault();e.stopPropagation();meheryCtaPost('cta',meheryPrimaryCtaLabel(),url);}return;}"
+                + "var button=t.closest('button.cta,.cta,.cta-btn,.banner-cta,[data-cta],a.cta');"
+                + "if(!button)return;"
+                + "var url=meheryCtaUrl(button);"
+                + "var lab=(button.innerText||button.textContent||'').trim()||meheryPrimaryCtaLabel();"
+                + "e.preventDefault();e.stopPropagation();"
+                + "meheryCtaPost('cta',lab,url);"
                 + "},true);"
                 + "})();";
     }
@@ -726,10 +1113,23 @@ public final class MeheryInAppActivity extends Activity {
         }
         if ("inline".equals(kind)) {
             return "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-                    + "<style>html,body{margin:0 !important;padding:0 !important;width:100% !important;max-width:100% !important;overflow:hidden;}"
-                    + ".preview-wrapper,.pop-up-dimensions,.banner-wrapper{margin:0 !important;padding:0 !important;width:100% !important;max-width:100% !important;left:0 !important;right:0 !important;}"
+                    + "<style>html,body{margin:0 !important;padding:0 !important;width:100% !important;max-width:100% !important;overflow:hidden;"
+                    + "background:transparent !important;background-color:transparent !important;background-image:none !important;}"
+                    + ".preview-wrapper,.pop-up-dimensions,.banner-wrapper,.inline-wrapper,.sheet{margin:0 !important;padding:0 !important;width:100% !important;max-width:100% !important;left:0 !important;right:0 !important;}"
+                    + "#mehery-campaign-bg-layer{display:none !important;}"
                     + ".close,.close-btn,.btn-close,.banner-close,.cross,[data-close],[data-dismiss]{display:none !important;}"
                     + "img{max-width:100%;height:auto;display:block;}</style>";
+        }
+        if ("floater".equals(kind)) {
+            return "<meta name=\"viewport\" content=\"width=140, initial-scale=1, maximum-scale=1\">"
+                    + "<style>html,body{margin:0 !important;padding:0 !important;width:100% !important;height:100% !important;overflow:hidden;"
+                    + "background:transparent !important;background-color:transparent !important;background-image:none !important;"
+                    + "border-radius:16px !important;}"
+                    + "#mehery-campaign-bg-layer{display:none !important;}"
+                    + "img,video,.hero-video{position:absolute !important;left:0 !important;top:0 !important;right:0 !important;bottom:0 !important;"
+                    + "width:100% !important;height:100% !important;max-width:none !important;max-height:none !important;"
+                    + "object-fit:cover !important;object-position:center center !important;margin:0 !important;padding:0 !important;"
+                    + "background:transparent !important;border-radius:16px !important;}</style>";
         }
         if (!"banner".equals(kind)) {
             String viewport = "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, maximum-scale=1\">";
@@ -748,9 +1148,16 @@ public final class MeheryInAppActivity extends Activity {
     public final class CloseBridge {
         @JavascriptInterface
         public void postMessage(String message) {
+            final String body = message == null ? "" : message.trim();
             runOnUiThread(new Runnable() {
                 @Override
                 public void run() {
+                    // CTA posts JSON {event,data:{label,value}}; plain http(s) is link navigation.
+                    if (body.startsWith("{") || body.startsWith("http://") || body.startsWith("https://")) {
+                        MeheryPushPlugin.notifyUnity("OnInAppLink", body);
+                        finish();
+                        return;
+                    }
                     dismiss();
                 }
             });
@@ -763,11 +1170,14 @@ public final class MeheryInAppActivity extends Activity {
 
         ExpandIcon(Context context) {
             super(context);
-            fill.setColor(0xFF111111);
+            // Dark translucent tile so the expand glyph stays visible on any creative.
+            fill.setColor(0x8A000000);
             glyph.setColor(Color.WHITE);
             glyph.setStyle(Paint.Style.STROKE);
             glyph.setStrokeCap(Paint.Cap.ROUND);
             glyph.setStrokeJoin(Paint.Join.ROUND);
+            setWillNotDraw(false);
+            setClickable(true);
         }
 
         @Override

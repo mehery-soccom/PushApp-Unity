@@ -18,17 +18,27 @@ namespace Mehery.Push
 
         public static void ShowInApp(string kind, string html, string align)
         {
-            ShowInApp(kind, html, align, "", "", "");
+            ShowInApp(kind, html, align, "", "", "", false, 0, 0);
         }
 
         public static void ShowInApp(string kind, string html, string align, string crossColor, string crossBgColor, string crossBorderColor)
+        {
+            ShowInApp(kind, html, align, crossColor, crossBgColor, crossBorderColor, false, 0, 0);
+        }
+
+        public static void ShowInApp(string kind, string html, string align, string crossColor, string crossBgColor, string crossBorderColor, bool draggable)
+        {
+            ShowInApp(kind, html, align, crossColor, crossBgColor, crossBorderColor, draggable, 0, 0);
+        }
+
+        public static void ShowInApp(string kind, string html, string align, string crossColor, string crossBgColor, string crossBorderColor, bool draggable, int widthPct, int heightPct)
         {
 #if UNITY_ANDROID && !UNITY_EDITOR
             try
             {
                 using (var plugin = new AndroidJavaClass("com.mehery.push.MeheryPushPlugin"))
                 {
-                    plugin.CallStatic("showInApp", kind ?? "", html ?? "", align ?? "");
+                    plugin.CallStatic("showInApp", kind ?? "", html ?? "", align ?? "", crossColor ?? "", crossBgColor ?? "", crossBorderColor ?? "", draggable, widthPct, heightPct);
                 }
             }
             catch (Exception error)
@@ -36,7 +46,7 @@ namespace Mehery.Push
                 Debug.LogWarning("[MeheryPush] in-app view failed. " + error.Message);
             }
 #elif UNITY_IOS && !UNITY_EDITOR
-            MeheryShowInApp(kind ?? "", html ?? "", align ?? "", crossColor ?? "", crossBgColor ?? "", crossBorderColor ?? "");
+            MeheryShowInApp(kind ?? "", html ?? "", align ?? "", crossColor ?? "", crossBgColor ?? "", crossBorderColor ?? "", draggable ? 1 : 0, widthPct, heightPct);
 #else
             Debug.Log("[MeheryPush] in-app html view is shown on a device.");
 #endif
@@ -72,7 +82,7 @@ namespace Mehery.Push
         static extern void MeheryClearPendingOpen();
 
         [DllImport("__Internal")]
-        static extern void MeheryShowInApp(string kind, string html, string align, string crossColor, string crossBgColor, string crossBorderColor);
+        static extern void MeheryShowInApp(string kind, string html, string align, string crossColor, string crossBgColor, string crossBorderColor, int draggable, int widthPct, int heightPct);
 
         [DllImport("__Internal")]
         static extern void MeheryHideInApp();

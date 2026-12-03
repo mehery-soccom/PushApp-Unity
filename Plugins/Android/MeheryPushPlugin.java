@@ -20,7 +20,19 @@ public final class MeheryPushPlugin {
     private MeheryPushPlugin() {}
 
     public static void showInApp(String kind, String html, String align) {
-        MeheryInAppOverlay.show(kind, html, align);
+        showInApp(kind, html, align, "", "", "", false, 0, 0);
+    }
+
+    public static void showInApp(String kind, String html, String align, String crossColor, String crossBgColor, String crossBorderColor) {
+        showInApp(kind, html, align, crossColor, crossBgColor, crossBorderColor, false, 0, 0);
+    }
+
+    public static void showInApp(String kind, String html, String align, String crossColor, String crossBgColor, String crossBorderColor, boolean draggable) {
+        showInApp(kind, html, align, crossColor, crossBgColor, crossBorderColor, draggable, 0, 0);
+    }
+
+    public static void showInApp(String kind, String html, String align, String crossColor, String crossBgColor, String crossBorderColor, boolean draggable, int widthPct, int heightPct) {
+        MeheryInAppOverlay.show(kind, html, align, crossColor, crossBgColor, crossBorderColor, draggable, widthPct, heightPct);
     }
 
     public static void hideInApp() {

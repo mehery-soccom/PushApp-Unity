@@ -1,7 +1,7 @@
 namespace Mehery.Push
 {
     /// <summary>
-    /// Same credentials the Flutter SDK takes in its constructor.
+    /// PushApp credentials for this Unity app.
     /// Identifier example: demo_1751694691225. Tenant is the text before the first _.
     /// </summary>
     public sealed class MeheryConfig

@@ -12,6 +12,23 @@ public final class MeheryInAppOverlay {
     private MeheryInAppOverlay() {}
 
     public static void show(final String kind, final String html, final String align) {
+        show(kind, html, align, "", "", "", false, 0, 0);
+    }
+
+    public static void show(final String kind, final String html, final String align,
+                            final String crossColor, final String crossBgColor, final String crossBorderColor) {
+        show(kind, html, align, crossColor, crossBgColor, crossBorderColor, false, 0, 0);
+    }
+
+    public static void show(final String kind, final String html, final String align,
+                            final String crossColor, final String crossBgColor, final String crossBorderColor,
+                            final boolean draggable) {
+        show(kind, html, align, crossColor, crossBgColor, crossBorderColor, draggable, 0, 0);
+    }
+
+    public static void show(final String kind, final String html, final String align,
+                            final String crossColor, final String crossBgColor, final String crossBorderColor,
+                            final boolean draggable, final int widthPct, final int heightPct) {
         final Activity activity = UnityPlayer.currentActivity;
         if (activity == null) {
             return;
@@ -26,6 +43,12 @@ public final class MeheryInAppOverlay {
                 intent.putExtra("kind", kind == null ? "roadblock" : kind);
                 intent.putExtra("html", html == null ? "" : html);
                 intent.putExtra("align", align == null ? "" : align);
+                intent.putExtra("cross", crossColor == null ? "" : crossColor);
+                intent.putExtra("cross_bg", crossBgColor == null ? "" : crossBgColor);
+                intent.putExtra("cross_border", crossBorderColor == null ? "" : crossBorderColor);
+                intent.putExtra("draggable", draggable);
+                intent.putExtra("width_pct", widthPct);
+                intent.putExtra("height_pct", heightPct);
                 activity.startActivity(intent);
             }
         });

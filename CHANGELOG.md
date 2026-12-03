@@ -2,8 +2,9 @@
 
 ## 0.1.0
 
-First published Unity package.
+Initial release of the PushApp Unity SDK.
 
-- Register a device, log a player in, log out, and send events on the same PushApp APIs as the Flutter SDK.
-- Show in-app HTML returned by Mehery.
-- Display Android and iOS notifications, including images and action buttons, and track open, button, and dismiss.
+- Added device registration, player login and logout, and event tracking through PushApp APIs.
+- Added support for displaying in-app HTML content delivered by Mehery.
+- Added Android and iOS push notification support, including images and action buttons.
+- Added tracking for notification opens, button clicks, and dismissals.
